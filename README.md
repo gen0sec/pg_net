@@ -233,7 +233,7 @@ select net.worker_restart();
 - Run `create extension pg_net;` in every listed database.
 - Each database has its own worker, which uses one slot of `max_worker_processes`. If there is no free slot, the server log shows a warning. Raise `max_worker_processes` and restart the server.
 - All workers connect as `pg_net.username`. The other `pg_net` settings also apply to every database.
-- In a database that is not listed, requests stay on `net.http_request_queue` and are not sent. The first such request of a session raises a warning, and `net.check_worker_is_up()` raises an error there.
+- In a database that is not listed, requests stay on `net.http_request_queue` and are not sent. The first such request of a session raises a warning, and `net.check_worker_is_up()` raises an error there. The warning is also written to the server log.
 - To drop a listed database, use `drop database <dbname> with (force);`, or first remove it from the list and run `net.worker_restart()`. If a request is still running there, the command can fail with `is being accessed by other users`. Run it again when the request has finished.
 - Do not list template databases. A worker stays connected to its database, so the database cannot be renamed or used as a template.
 
