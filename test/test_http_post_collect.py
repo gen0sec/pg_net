@@ -161,3 +161,27 @@ def test_http_post_empty_body(sess):
 
     assert response is not None
     assert response["body"] == "POST\n"
+
+
+def test_http_post_kafka_rest_proxy_content_type(sess):
+    """Confirm that Kafka REST Proxy media types (application/vnd.kafka.*+json)
+    are accepted -- the queue worker is content-type-agnostic and the wrapper
+    must let this through for callers POSTing to a Kafka REST Proxy."""
+
+    for content_type in (
+        "application/vnd.kafka.json.v2+json",
+        "application/vnd.kafka.binary.v2+json",
+        "application/vnd.kafka.v2+json",
+    ):
+        (request_id,) = sess.execute(
+            text("""
+            select net.http_post(
+                url:='http://localhost:8080/post',
+                body:='{"records":[{"value":{"hello":"world"}}]}'::jsonb,
+                headers:=jsonb_build_object('Content-Type', CAST(:ct AS text))
+            );
+            """),
+            {"ct": content_type},
+        ).fetchone()
+
+        assert request_id is not None

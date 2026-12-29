@@ -113,6 +113,23 @@ LANGUAGE c IMMUTABLE AS '$libdir/pg_net'
 
 ALTER FUNCTION net._urlencode_string (string varchar) OWNER TO postgres;
 
+CREATE FUNCTION net._with_idempotency_key(headers jsonb
+                                        , idempotency_key text)
+RETURNS jsonb
+LANGUAGE sql IMMUTABLE
+AS $$
+    select coalesce(
+        (
+            select jsonb_object_agg(key, value)
+            from jsonb_each(coalesce(headers, '{}'::jsonb))
+            where lower(key) <> 'idempotency-key'
+        ),
+        '{}'::jsonb
+    ) || jsonb_build_object('Idempotency-Key', idempotency_key);
+$$;
+
+ALTER FUNCTION net._with_idempotency_key (headers jsonb, idempotency_key text) OWNER TO postgres;
+
 CREATE FUNCTION net.check_worker_is_up()
 RETURNS void
 LANGUAGE plpgsql
@@ -149,7 +166,9 @@ CREATE FUNCTION net.http_delete(url text
                               , params jsonb = CAST('{}' AS jsonb)
                               , headers jsonb = CAST('{}' AS jsonb)
                               , timeout_milliseconds integer = 5000
-                              , body jsonb = CAST(NULL AS jsonb))
+                              , body jsonb = CAST(NULL AS jsonb)
+                              , max_retries integer = 0
+                              , idempotency_key text = CAST(NULL AS text))
 RETURNS bigint
 LANGUAGE plpgsql
 AS $$
@@ -161,14 +180,19 @@ begin
     into params_array
     from jsonb_each_text(params);
 
+    if idempotency_key is not null then
+        headers := net._with_idempotency_key(headers, idempotency_key);
+    end if;
+
     -- Add to the request queue
-    insert into net.http_request_queue(method, url, headers, body, timeout_milliseconds)
+    insert into net.http_request_queue(method, url, headers, body, timeout_milliseconds, max_retries)
     values (
         'DELETE',
         net._encode_url_with_params_array(url, params_array),
         headers,
         convert_to(body::text, 'UTF8'),
-        timeout_milliseconds
+        timeout_milliseconds,
+        max_retries
     )
     returning id
     into request_id;
@@ -179,12 +203,14 @@ begin
 end
 $$;
 
-ALTER FUNCTION net.http_delete (url text, params jsonb, headers jsonb, timeout_milliseconds integer, body jsonb) OWNER TO postgres;
+ALTER FUNCTION net.http_delete (url text, params jsonb, headers jsonb, timeout_milliseconds integer, body jsonb, max_retries integer, idempotency_key text) OWNER TO postgres;
 
 CREATE FUNCTION net.http_get(url text
                            , params jsonb = CAST('{}' AS jsonb)
                            , headers jsonb = CAST('{}' AS jsonb)
-                           , timeout_milliseconds integer = 5000)
+                           , timeout_milliseconds integer = 5000
+                           , max_retries integer = 0
+                           , idempotency_key text = CAST(NULL AS text))
 RETURNS bigint
 LANGUAGE plpgsql
 AS $$
@@ -196,13 +222,18 @@ begin
     into params_array
     from jsonb_each_text(params);
 
+    if idempotency_key is not null then
+        headers := net._with_idempotency_key(headers, idempotency_key);
+    end if;
+
     -- Add to the request queue
-    insert into net.http_request_queue(method, url, headers, timeout_milliseconds)
+    insert into net.http_request_queue(method, url, headers, timeout_milliseconds, max_retries)
     values (
         'GET',
         net._encode_url_with_params_array(url, params_array),
         headers,
-        timeout_milliseconds
+        timeout_milliseconds,
+        max_retries
     )
     returning id
     into request_id;
@@ -213,13 +244,15 @@ begin
 end
 $$;
 
-ALTER FUNCTION net.http_get (url text, params jsonb, headers jsonb, timeout_milliseconds integer) OWNER TO postgres;
+ALTER FUNCTION net.http_get (url text, params jsonb, headers jsonb, timeout_milliseconds integer, max_retries integer, idempotency_key text) OWNER TO postgres;
 
 CREATE FUNCTION net.http_post(url text
                             , body jsonb = CAST('{}' AS jsonb)
                             , params jsonb = CAST('{}' AS jsonb)
                             , headers jsonb = CAST('{"Content-Type": "application/json"}' AS jsonb)
-                            , timeout_milliseconds integer = 5000)
+                            , timeout_milliseconds integer = 5000
+                            , max_retries integer = 0
+                            , idempotency_key text = CAST(NULL AS text))
 RETURNS bigint
 LANGUAGE plpgsql
 AS $$
@@ -245,9 +278,14 @@ begin
         select headers || '{"Content-Type": "application/json"}'::jsonb into headers;
     end if;
 
-    -- Confirm that the content-type is set as "application/json"
-    if content_type <> 'application/json' then
-        raise exception 'Content-Type header must be "application/json"';
+    -- Confirm that the content-type is "application/json" or a Kafka REST
+    -- Proxy JSON media type (application/vnd.kafka.<embedded>+json, e.g.
+    -- application/vnd.kafka.json.v2+json). The body parameter is jsonb so
+    -- the wire payload is always JSON-shaped; this guard exists only to
+    -- catch obvious mismatches between the declared header and the body.
+    if content_type <> 'application/json'
+       and content_type not like 'application/vnd.kafka.%+json' then
+        raise exception 'Content-Type header must be "application/json" or "application/vnd.kafka.<variant>+json"';
     end if;
 
     select
@@ -257,14 +295,19 @@ begin
     from
         jsonb_each_text(params);
 
+    if idempotency_key is not null then
+        headers := net._with_idempotency_key(headers, idempotency_key);
+    end if;
+
     -- Add to the request queue
-    insert into net.http_request_queue(method, url, headers, body, timeout_milliseconds)
+    insert into net.http_request_queue(method, url, headers, body, timeout_milliseconds, max_retries)
     values (
         'POST',
         net._encode_url_with_params_array(url, params_array),
         headers,
         convert_to(body::text, 'UTF8'),
-        timeout_milliseconds
+        timeout_milliseconds,
+        max_retries
     )
     returning id
     into request_id;
@@ -275,7 +318,7 @@ begin
 end
 $$;
 
-ALTER FUNCTION net.http_post (url text, body jsonb, params jsonb, headers jsonb, timeout_milliseconds integer) OWNER TO postgres;
+ALTER FUNCTION net.http_post (url text, body jsonb, params jsonb, headers jsonb, timeout_milliseconds integer, max_retries integer, idempotency_key text) OWNER TO postgres;
 
 CREATE FUNCTION net.wait_until_running()
 RETURNS void
@@ -310,6 +353,7 @@ CREATE UNLOGGED TABLE net._http_response (
   , timed_out boolean
   , error_msg text
   , created timestamp with time zone DEFAULT now() NOT NULL
+  , attempts integer DEFAULT 1 NOT NULL
 );
 
 ALTER TABLE net._http_response OWNER TO postgres;
@@ -321,6 +365,10 @@ CREATE UNLOGGED TABLE net.http_request_queue (
   , headers jsonb
   , body bytea
   , timeout_milliseconds integer NOT NULL
+  , max_retries integer DEFAULT 0 NOT NULL
+  , attempts integer DEFAULT 0 NOT NULL
+  , next_attempt_at timestamp with time zone DEFAULT now() NOT NULL
+  , CONSTRAINT http_request_queue_max_retries_check CHECK (max_retries >= 0)
 );
 
 ALTER TABLE net.http_request_queue OWNER TO postgres;
