@@ -12,7 +12,8 @@ jobs:
   # The Linux jobs of upstream's reusable workflow (supabase/xpg reusable_extension_ci.yml, v2.8.0),
   # which can't run without its macOS job.
   test:
-    runs-on: standard-4
+    # Ubicloud: the repository is public, and self-hosted runners do not take public repositories.
+    runs-on: ubicloud-standard-4
     strategy:
       fail-fast: false
       matrix:
@@ -36,7 +37,8 @@ jobs:
         run: nix develop --command xpg --cassert -v ${{ matrix.pg-version }} test
 
   coverage:
-    runs-on: standard-4
+    # Ubicloud: the repository is public, and self-hosted runners do not take public repositories.
+    runs-on: ubicloud-standard-4
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
