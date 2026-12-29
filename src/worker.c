@@ -581,6 +581,45 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
   proc_exit(EXIT_FAILURE);
 }
 
+// Splits a pg_net.database_name value into names that point into `raw`, which is modified.
+// Returns NULL, or what is wrong with the value.
+static const char *split_database_names(char *raw, List **names) {
+  if (!SplitGUCList(raw, ',', names)) return "List syntax is invalid.";
+
+  if (list_length(*names) > NET_MAX_DATABASES)
+    return psprintf("At most %d databases can be listed.", NET_MAX_DATABASES);
+
+  for (int i = 0; i < list_length(*names); i++) {
+    const char *name = list_nth(*names, i);
+
+    if (name[0] == '\0') return "A database name is empty.";
+    if (strlen(name) >= NAMEDATALEN) return psprintf("Database name \"%s\" is too long.", name);
+
+    for (int j = 0; j < i; j++)
+      if (strcmp(name, list_nth(*names, j)) == 0)
+        return psprintf("Database \"%s\" is listed more than once.", name);
+  }
+
+  return NULL;
+}
+
+// Syntax only, it also runs in the postmaster where the catalogs can't be read
+static bool check_database_name(char **newval, __attribute__((unused)) void **extra,
+                                __attribute__((unused)) GucSource source) {
+  if (*newval == NULL) return true;
+
+  char       *raw     = pstrdup(*newval);
+  List       *names   = NIL;
+  const char *problem = split_database_names(raw, &names);
+
+  if (problem) GUC_check_errdetail("%s", problem);
+
+  list_free(names);
+  pfree(raw);
+
+  return problem == NULL;
+}
+
 // GUC check hook for pg_net.ttl. The value is parsed with interval_in so that an invalid value is
 // rejected at SET/ALTER SYSTEM/config-reload time instead of making the worker fail when it tries
 // to delete expired responses. Negative intervals are rejected too since they'd expire every
@@ -718,8 +757,8 @@ void _PG_init(void) {
       &guc_retry_max_delay_milliseconds, 60000, 0, 86400000, PGC_SIGHUP, 0, NULL, NULL, NULL);
 
   DefineCustomStringVariable("pg_net.database_name", "Database where the worker will connect to",
-                             NULL, &guc_database_name, "postgres", PGC_SU_BACKEND, 0, NULL, NULL,
-                             NULL);
+                             NULL, &guc_database_name, "postgres", PGC_SU_BACKEND, 0,
+                             check_database_name, NULL, NULL);
 
   DefineCustomStringVariable("pg_net.username", "Connection user for the worker", NULL,
                              &guc_username, NULL, PGC_SU_BACKEND, 0, NULL, NULL, NULL);
