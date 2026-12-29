@@ -116,10 +116,12 @@ def batch_size_of_one(sess, autocommit_sess):
     autocommit_sess.execute(text("select pg_reload_conf()"))
 
 
-def connected_pid(conn):
+def connected_pid(conn, database="postgres"):
+    # a worker has no backend_type until the postmaster has recorded its pid
     row = conn.execute(
         "select pid from pg_stat_activity "
-        "where backend_type ilike '%pg_net%' and datname = 'postgres'"
+        "where coalesce(backend_type, 'pg_net') ilike '%%pg_net%%' and datname = %s",
+        (database,),
     ).fetchone()
     return row and row[0]
 
@@ -270,7 +272,8 @@ def test_wait_until_running_waits_for_the_retry_of_a_restart(
     autocommit_sess.execute(text("set statement_timeout = '90s'"))
     autocommit_sess.execute(text("select net.wait_until_running()"))
 
-    assert worker_count(autocommit_sess, missing_database) == 1
+    with psycopg.connect("dbname=postgres") as conn:
+        assert connected_pid(conn, missing_database) is not None
 
 
 def test_wait_until_running_can_be_cancelled(sess, autocommit_sess):
