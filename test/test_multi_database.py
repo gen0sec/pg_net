@@ -591,3 +591,35 @@ def test_check_worker_is_up_is_per_database(new_database):
     assert error.value.diag.message_hint == (
         "check that the database is listed in pg_net.database_name and see the server log"
     )
+
+
+def clean_worker_exits():
+    return server_log_text().count("exited with exit code 0")
+
+
+def test_duplicate_worker_of_a_slot_exits(new_database, tmp_path):
+    source = Path(__file__).parent / "fixtures" / "duplicate_worker.c"
+    library = tmp_path / "duplicate_worker.so"
+    include = value("select setting from pg_config where name = 'INCLUDEDIR-SERVER'")
+    subprocess.run(
+        ["cc", "-shared", "-fPIC", "-I", include, "-o", library, source], check=True
+    )
+    other = new_database()
+    serve("postgres", other)
+    before = worker_pids()
+    exits = clean_worker_exits()
+
+    query(
+        f"create function start_pg_net_worker(int) returns bool language c as '{library}'"
+    )
+    try:
+        assert value("select start_pg_net_worker(1)")
+        wait_until(
+            clean_worker_exits,
+            lambda count: count > exits,
+            description="the duplicate worker to exit",
+        )
+        assert worker_pids() == before
+        assert sorted(worker_databases()) == sorted(["postgres", other])
+    finally:
+        query("drop function start_pg_net_worker(int)")
