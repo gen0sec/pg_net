@@ -20,6 +20,8 @@ late_port = 8092
 seen = {}
 # the `Idempotency-Key` header each `key` arrived with, one entry per attempt
 idempotency_keys = {}
+# every `Idempotency-Key` header of the latest attempt of each `key`
+idempotency_headers = {}
 # the `User-Agent` header each `key` arrived with, one entry per attempt
 user_agents = {}
 seen_lock = threading.Lock()
@@ -55,6 +57,7 @@ class FlakyHandler(BaseHTTPRequestHandler):
             idempotency_keys.setdefault(key, []).append(
                 self.headers.get("Idempotency-Key")
             )
+            idempotency_headers[key] = self.headers.get_all("Idempotency-Key")
             user_agents.setdefault(key, []).append(self.headers.get("User-Agent"))
 
         # a negative `fail` never succeeds
@@ -114,6 +117,12 @@ def idempotency_keys_of(key):
     """The Idempotency-Key header of every attempt the server received for `key`"""
     with seen_lock:
         return list(idempotency_keys.get(key, []))
+
+
+def idempotency_headers_of(key):
+    """All the Idempotency-Key headers of the latest attempt for `key`"""
+    with seen_lock:
+        return idempotency_headers.get(key)
 
 
 def retry_row(sess, request_id):
@@ -265,7 +274,7 @@ def test_idempotency_key_replaces_a_header_of_any_case(sess):
     )
 
     assert collect_response_sync(sess, request_id)["status"] == "SUCCESS"
-    assert idempotency_keys_of("idempotent-header") == ["from-the-argument"]
+    assert idempotency_headers_of("idempotent-header") == ["from-the-argument"]
 
 
 def test_no_idempotency_key_is_sent_by_default(sess):
@@ -363,7 +372,7 @@ def test_honors_the_retry_after_header(sess, autocommit_sess):
             text(
                 f"""
             select net.http_get(
-                'http://127.0.0.1:{flaky_port}/always?key=retry-after&fail=1&status=429&retry_after=1',
+                'http://127.0.0.1:{flaky_port}/always?key=retry-after&fail=1&status=429&retry_after=3',
                 max_retries := 1
             );
         """
@@ -378,10 +387,119 @@ def test_honors_the_retry_after_header(sess, autocommit_sess):
 
         assert response["status_code"] == 200
         assert retry_row(sess, request_id)["attempts"] == 2
-        assert elapsed < 60
+        assert 2.5 < elapsed < 30
     finally:
         autocommit_sess.execute(
             text("alter system reset pg_net.retry_base_delay_milliseconds")
+        )
+        autocommit_sess.execute(text("select pg_reload_conf()"))
+
+
+def insert_queue_row(sess, key, attempts):
+    """Queues a request that always fails, with `attempts` written by hand, and wakes"""
+    # a constraint may reject values the worker must still survive
+    sess.execute(
+        text("""
+        alter table net.http_request_queue
+        drop constraint if exists http_request_queue_attempts_check
+        """)
+    )
+    return http_request(
+        sess,
+        text(
+            f"""
+        with queued as (
+            insert into net.http_request_queue(method, url, timeout_milliseconds, attempts)
+            values ('GET', 'http://127.0.0.1:{flaky_port}/always?key={key}&fail=-1', 5000, {attempts})
+            returning id
+        )
+        select id from queued, lateral (select net.wake()) as woken
+    """
+        ),
+    )
+
+
+def worker_pid(sess):
+    sess.rollback()
+    return sess.execute(
+        text("select pid from pg_stat_activity where backend_type ilike '%pg_net%'")
+    ).scalar()
+
+
+def wait_for_response(sess, request_id):
+    """Waits for the response row without waking the worker"""
+
+    def fetch():
+        sess.rollback()
+        return retry_row(sess, request_id)
+
+    return wait_until(fetch, lambda row: row is not None, description="a response")
+
+
+def test_a_due_retry_left_on_the_queue_keeps_the_worker_awake(sess, autocommit_sess):
+    """a retry can fall due after the pass took its batch, it must not wait for a wake"""
+    # no request is taken, so the row is still there and due when the queue is checked
+    autocommit_sess.execute(text("alter system set pg_net.batch_size = 0"))
+    autocommit_sess.execute(text("select pg_reload_conf()"))
+
+    try:
+        time.sleep(0.5)
+        request_id = insert_queue_row(sess, "left-due", 1)
+        time.sleep(1.5)
+        assert queue_length(sess, request_id) == 1
+        sess.rollback()
+    finally:
+        autocommit_sess.execute(text("alter system reset pg_net.batch_size"))
+        autocommit_sess.execute(text("select pg_reload_conf()"))
+
+    assert wait_for_response(sess, request_id)["attempts"] == 2
+
+
+def test_negative_attempts_do_not_crash_the_worker(sess):
+    """a negative count written by hand gets the shortest backoff"""
+    pid = worker_pid(sess)
+    # this count used to shift the base delay into a hugely negative one
+    request_id = insert_queue_row(sess, "negative", -4)
+
+    assert wait_for_response(sess, request_id)["attempts"] == 1
+    assert request_count("negative") == 5
+    assert worker_pid(sess) == pid
+
+
+def test_the_attempt_count_does_not_overflow(sess):
+    """a count at the integer maximum has no retries left"""
+    request_id = insert_queue_row(sess, "overflow", 2147483647)
+
+    assert wait_for_response(sess, request_id)["attempts"] == 2147483647
+    assert request_count("overflow") == 1
+
+
+def test_a_huge_retry_after_is_capped(sess, autocommit_sess):
+    """seconds that don't fit in milliseconds still mean the longest delay"""
+    autocommit_sess.execute(
+        text("alter system set pg_net.retry_max_delay_milliseconds = 4000")
+    )
+    autocommit_sess.execute(text("select pg_reload_conf()"))
+
+    try:
+        started = time.monotonic()
+        request_id = http_request(
+            sess,
+            text(
+                f"""
+            select net.http_get(
+                'http://127.0.0.1:{flaky_port}/always?key=huge&fail=1&status=429&retry_after=9223372036854776',
+                max_retries := 1
+            );
+        """
+            ),
+        )
+
+        assert wait_for_response(sess, request_id)["attempts"] == 2
+        assert time.monotonic() - started > 3.5
+    finally:
+        autocommit_sess.execute(
+            text("alter system reset pg_net.retry_max_delay_milliseconds")
         )
         autocommit_sess.execute(text("select pg_reload_conf()"))
 
@@ -446,7 +564,7 @@ def test_honors_the_retry_after_of_the_final_redirect_hop(sess, long_backoff):
         text(
             f"""
         select net.http_get(
-            'http://127.0.0.1:{flaky_port}/redirect?key=redirected&fail=1&status=429&retry_after=1',
+            'http://127.0.0.1:{flaky_port}/redirect?key=redirected&fail=1&status=429&retry_after=3',
             max_retries := 1
         );
     """
@@ -460,7 +578,7 @@ def test_honors_the_retry_after_of_the_final_redirect_hop(sess, long_backoff):
     assert response["status_code"] == 200
     assert retry_row(sess, request_id)["attempts"] == 2
     # the first hop asks for 300 seconds, capped by retry_max_delay_milliseconds to 60
-    assert time.monotonic() - started < 30
+    assert 2.5 < time.monotonic() - started < 30
 
 
 def test_every_attempt_keeps_the_user_agent_and_idempotency_key(sess):

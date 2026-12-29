@@ -92,7 +92,8 @@ void init_curl_handle(CurlHandle *handle, RequestQueueRow row) {
     handle->timeout_milliseconds = guc_max_timeout_ms;
   }
 
-  handle->attempts    = row.attempts + 1; // this handle is doing the next attempt
+  // this handle is doing the next attempt
+  handle->attempts    = row.attempts < INT32_MAX ? row.attempts + 1 : INT32_MAX;
   handle->max_retries = row.max_retries;
 
   // the request can only be requeued while its columns are still around, and the SPI tuple table
@@ -297,12 +298,13 @@ RequestQueueRow get_request_queue_row(HeapTuple spi_tupval, TupleDesc spi_tupdes
                            bodyBin, attempts, max_retries, headersJson};
 }
 
-// true when the queue holds requests scheduled for a later attempt. Requests that are already due
-// are not considered, otherwise a direct insertion on the queue would be picked up without a wake.
+// true when the queue holds requests scheduled for a later time or waiting for another attempt,
+// which may already be due. Due requests that were never attempted are not considered, otherwise a
+// direct insertion on the queue would be picked up without a wake.
 bool queue_has_scheduled_requests(void) {
   if (sel_queue_plan == NULL) {
     sel_queue_plan = prepare_and_save_plan("\
-        SELECT true FROM net.http_request_queue WHERE next_attempt_at > clock_timestamp() LIMIT 1",
+        SELECT true FROM net.http_request_queue WHERE next_attempt_at > clock_timestamp() OR attempts > 0 LIMIT 1",
                                            0, NULL);
   }
 
@@ -474,7 +476,8 @@ static int64 retry_after_milliseconds(CURL *ez_handle) {
     while (*end == ' ' || *end == '\t')
       end++;
 
-    if (*end == '\0') return delay_secs > 0 ? (int64)delay_secs * 1000 : 0;
+    // the server controls the value, clamp it so the multiplication can't overflow
+    if (*end == '\0') return delay_secs > 0 ? Min((int64)delay_secs, INT32_MAX) * 1000 : 0;
   }
 
   time_t retry_at = curl_getdate(hdr->value, NULL);
@@ -483,15 +486,13 @@ static int64 retry_after_milliseconds(CURL *ez_handle) {
 
   double delay = difftime(retry_at, time(NULL));
 
-  return delay > 0 ? (int64)(delay * 1000) : 0;
+  return delay > 0 ? (int64)(Min(delay, (double)INT32_MAX) * 1000) : 0;
 }
 
 // Exponential backoff on the number of attempts already made
 static int64 backoff_milliseconds(int32 attempts, RetryPolicy policy) {
-  int shift = attempts - 1;
-
-  if (shift > 20) // the cap below makes any bigger shift pointless, and keeps the shift in range
-    shift = 20;
+  // the cap below makes any shift above 20 pointless, and attempts written by hand may be negative
+  int shift = attempts > 1 ? Min(attempts - 1, 20) : 0;
 
   return (int64)policy.base_delay_milliseconds << shift;
 }
