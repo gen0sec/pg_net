@@ -201,6 +201,10 @@ We provide a function that reloads the config with `pg_reload_conf` and restarts
 select net.worker_restart();
 ```
 
+If the worker cannot connect, for example because the database in `pg_net.database_name` or the role in `pg_net.username` does not exist, it retries with growing delays of up to 60 seconds, and the server log shows the reason.
+`net.worker_restart()` makes it retry after about a second.
+`net.wait_until_running()` also returns while the worker cannot connect, so a return does not mean that requests are being processed.
+
 Note that doing `ALTER SYSTEM` requires SUPERUSER but on PostgreSQL >= 15, you can do:
 
 ```
