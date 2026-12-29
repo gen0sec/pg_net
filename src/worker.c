@@ -241,6 +241,39 @@ static void wake_at_commit(XactEvent event, __attribute__((unused)) void *arg) {
   }
 }
 
+// Whether the list the workers last read is current and does not name the database. A listed
+// database can be without a worker for a while, during a restart or between failed connects.
+static bool is_unlisted(const char *database) {
+  WorkerSlot *first = &net_shared->slots[0];
+
+  SpinLockAcquire(&net_shared->mutex);
+  bool unlisted = net_shared->list_read && !pg_atomic_read_u32(&first->got_restart) &&
+                  net_shared->list_restarts == pg_atomic_read_u32(&first->restarts);
+  for (int i = 0; unlisted && i < net_shared->nlisted; i++)
+    unlisted = strcmp(net_shared->listed[i], database) != 0;
+  // a worker restarted on its own may have read a newer list
+  for (int i = 0; unlisted && i < NET_MAX_DATABASES; i++)
+    unlisted = strcmp(net_shared->slots[i].dbname, database) != 0;
+  SpinLockRelease(&net_shared->mutex);
+
+  return unlisted;
+}
+
+static void warn_if_unlisted(void) {
+  static bool warned = false;
+
+  if (warned || find_database_slot()) return;
+
+  const char *database = get_database_name(MyDatabaseId);
+  if (!is_unlisted(database)) return;
+
+  ereport(WARNING,
+          errmsg("database \"%s\" has no pg_net worker, queued requests are not sent", database),
+          errhint("The database must be listed in pg_net.database_name. net.worker_restart() "
+                  "applies a changed list."));
+  warned = true;
+}
+
 PG_FUNCTION_INFO_V1(wake);
 Datum wake(__attribute__((unused)) PG_FUNCTION_ARGS) {
   // RegisterXactCallback appends a new entry to a backend-wide list on every call and never
@@ -252,6 +285,9 @@ Datum wake(__attribute__((unused)) PG_FUNCTION_ARGS) {
     RegisterXactCallback(wake_at_commit, NULL);
     wake_commit_cb_registered = true;
   }
+
+  // once per transaction is enough, one transaction can queue many requests
+  if (!wake_commit_cb_active) warn_if_unlisted();
 
   wake_commit_cb_active = true;
 
@@ -502,6 +538,16 @@ static void register_workers(List *databases) {
   }
 }
 
+static void publish_list(List *databases) {
+  SpinLockAcquire(&net_shared->mutex);
+  net_shared->nlisted = list_length(databases);
+  for (int i = 0; i < net_shared->nlisted; i++)
+    strlcpy(net_shared->listed[i], list_nth(databases, i), NAMEDATALEN);
+  net_shared->list_restarts = pg_atomic_read_u32(&my_slot->restarts);
+  net_shared->list_read     = true;
+  SpinLockRelease(&net_shared->mutex);
+}
+
 // Two workers connected to one database would send its requests twice. After the list is reordered
 // the previous worker of the database can still be running, so ask it to restart and wait for it.
 static void acquire_database_name(const char *name) {
@@ -621,6 +667,8 @@ void pg_net_worker(Datum main_arg) {
 
   // the handlers need the slot, signals stay blocked until it is claimed
   BackgroundWorkerUnblockSignals();
+
+  if (slot_index == 0) publish_list(databases);
 
   if (databases == NIL) wait_for_a_database();
 
@@ -966,6 +1014,8 @@ static void net_shmem_startup(void) {
       slot->latch     = NULL;
       slot->dbname[0] = '\0';
     }
+
+    net_shared->list_read = false;
 
     SpinLockInit(&net_shared->mutex);
 
