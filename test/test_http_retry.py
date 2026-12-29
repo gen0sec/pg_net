@@ -441,6 +441,55 @@ def test_a_due_retry_left_on_the_queue_keeps_the_worker_awake(sess, autocommit_s
     assert wait_for_response(sess, request_id)["attempts"] == 2
 
 
+def test_negative_attempts_do_not_crash_the_worker(sess):
+    """a negative count written by hand gets the shortest backoff"""
+    pid = worker_pid(sess)
+    # this count used to shift the base delay into a hugely negative one
+    request_id = insert_queue_row(sess, "negative", -4)
+
+    assert wait_for_response(sess, request_id)["attempts"] == 1
+    assert request_count("negative") == 5
+    assert worker_pid(sess) == pid
+
+
+def test_the_attempt_count_does_not_overflow(sess):
+    """a count at the integer maximum has no retries left"""
+    request_id = insert_queue_row(sess, "overflow", 2147483647)
+
+    assert wait_for_response(sess, request_id)["attempts"] == 2147483647
+    assert request_count("overflow") == 1
+
+
+def test_a_huge_retry_after_is_capped(sess, autocommit_sess):
+    """seconds that don't fit in milliseconds still mean the longest delay"""
+    autocommit_sess.execute(
+        text("alter system set pg_net.retry_max_delay_milliseconds = 4000")
+    )
+    autocommit_sess.execute(text("select pg_reload_conf()"))
+
+    try:
+        started = time.monotonic()
+        request_id = http_request(
+            sess,
+            text(
+                f"""
+            select net.http_get(
+                'http://127.0.0.1:{flaky_port}/always?key=huge&fail=1&status=429&retry_after=9223372036854776',
+                max_retries := 1
+            );
+        """
+            ),
+        )
+
+        assert wait_for_response(sess, request_id)["attempts"] == 2
+        assert time.monotonic() - started > 3.5
+    finally:
+        autocommit_sess.execute(
+            text("alter system reset pg_net.retry_max_delay_milliseconds")
+        )
+        autocommit_sess.execute(text("select pg_reload_conf()"))
+
+
 def test_max_retries_cannot_be_negative(sess):
     """the queue rejects a negative max_retries"""
     with pytest.raises(Exception) as execinfo:
