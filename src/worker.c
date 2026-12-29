@@ -13,6 +13,8 @@
 #include "event.h"
 #include "util.h"
 
+#include <storage/pmsignal.h>
+
 #define MIN_LIBCURL_VERSION_NUM                                                                    \
   0x075300 // This is the 7.83.0 version in hex as defined in curl/curlver.h
 #define REQUIRED_LIBCURL_ERR_MSG                                                                   \
@@ -141,6 +143,14 @@ static bool is_settled(WorkerSlot *slot, RestartSnapshot before) {
   return status == WS_RUNNING || status == WS_UNAVAILABLE;
 }
 
+// PostgreSQL 15 and older can miss the exit of a worker and then start its successor only at the
+// next wake up of the postmaster.
+static void nudge_postmaster(void) {
+#if PG_VERSION_NUM < 160000
+  SendPostmasterSignal(PMSIGNAL_BACKGROUND_WORKER_CHANGE);
+#endif
+}
+
 static void wait_until_settled(WorkerSlot *slot, RestartSnapshot before) {
   if (is_settled(slot, before)) // fast return without sleeping, in case condition is fulfilled
     return;
@@ -148,7 +158,7 @@ static void wait_until_settled(WorkerSlot *slot, RestartSnapshot before) {
   ConditionVariablePrepareToSleep(&net_shared->cv);
   while (!is_settled(slot, before)) {
     // the timeout bounds the cost of a missed broadcast
-    ConditionVariableTimedSleep(&net_shared->cv, 1000, PG_WAIT_EXTENSION);
+    if (ConditionVariableTimedSleep(&net_shared->cv, 1000, PG_WAIT_EXTENSION)) nudge_postmaster();
   }
   ConditionVariableCancelSleep();
 }
@@ -200,6 +210,15 @@ static void wake_at_commit(XactEvent event, __attribute__((unused)) void *arg) {
       WorkerSlot *slot     = find_database_slot();
       uint32      expected = 0;
       bool success = slot && pg_atomic_compare_exchange_u32(&slot->should_wake, &expected, 1);
+
+      if (!slot) { // the worker may be one the postmaster has not restarted
+        static TimestampTz nudged_at = 0;
+        TimestampTz        now       = GetCurrentTimestamp();
+        if (TimestampDifferenceExceeds(nudged_at, now, 1000)) {
+          nudge_postmaster();
+          nudged_at = now;
+        }
+      }
 
       if (success) {
         // only wake the worker on first put, so if many concurrent wakes come we only
