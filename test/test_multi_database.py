@@ -570,3 +570,24 @@ def test_empty_list_serves_nothing(new_database):
 
     serve("postgres")
     wait_for_response("postgres", queued)
+
+
+def test_check_worker_is_up_is_per_database(new_database):
+    listed, unlisted = new_database(), new_database()
+    set_list(f"postgres, {listed}")
+    restart_workers("postgres", listed)
+
+    for database in ("postgres", listed):
+        query("select net.check_worker_is_up()", dbname=database)
+
+    with pytest.raises(psycopg.errors.RaiseException) as error:
+        query("select net.check_worker_is_up()", dbname=unlisted)
+
+    assert error.value.diag.message_primary == "the pg_net background worker is not up"
+    assert (
+        error.value.diag.message_detail
+        == "no pg_net background worker is connected to this database"
+    )
+    assert error.value.diag.message_hint == (
+        "check that the database is listed in pg_net.database_name and see the server log"
+    )
