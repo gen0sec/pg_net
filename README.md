@@ -144,7 +144,16 @@ When upgrading pg_net, the new library is loaded on postgres restart while the `
 alter extension pg_net update;
 ```
 
-Until that runs, the worker logs a warning and leaves the requests on the queue, it starts processing them as soon as the extension is updated.
+On a version before 0.21.0, the worker logs a warning and leaves the requests on the queue until that runs. It starts processing them as soon as the extension is updated.
+
+On 0.21.0, the worker keeps processing requests and logs no warning, but the update is still needed: until it runs, `net.http_collect_response` can fail.
+
+Updating from a version before 0.21.0 drops and recreates `net.http_get`, `net.http_post` and `net.http_delete`:
+
+- Custom grants and revokes on them are lost, as are `ALTER FUNCTION` settings. They must be applied again. `PUBLIC` can execute the new functions, even where that was revoked before, unless `ALTER DEFAULT PRIVILEGES` says otherwise.
+- Any object that depends on one of them makes the update fail, such as a view, a materialized view, a column default or a `BEGIN ATOMIC` function. Drop it first and create it again afterwards.
+
+Updating to 0.22.0 also resets the `ALTER FUNCTION` settings of `net.http_collect_response` and `net._http_collect_response`; grants on these two are kept.
 
 ---
 
