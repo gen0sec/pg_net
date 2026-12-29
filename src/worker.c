@@ -36,9 +36,10 @@ typedef enum {
   EXTENSION_LOCK_CONFLICT, // another session holds or waits for a lock on the tables
 } ExtensionLock;
 
-static WorkerState *worker_state            = NULL;
-static CURLM       *curl_mhandle            = NULL;
-static bool         curl_global_initialized = false;
+static NetShared  *net_shared              = NULL;
+static WorkerSlot *my_slot                 = NULL; // only set in the worker process
+static CURLM      *curl_mhandle            = NULL;
+static bool        curl_global_initialized = false;
 
 static const int    curl_handle_event_timeout_ms = 1000;
 static const int    net_worker_restart_time_sec  = 1;
@@ -75,40 +76,41 @@ PGDLLEXPORT void pg_net_worker(Datum main_arg) pg_attribute_noreturn();
  * It avoids a narrow race condition in which the latch is set to
  * NULL by the pg_net background worker between checking the latch
  * pointer for null and calling SetLatch. To avoid this race the
- * shared_latch in the WorkerState struct is marked as a volatile
+ * latch in the WorkerSlot struct is marked as a volatile
  * pointer. This volatile pointer is then loaded once in this
  * function and only that loaded value is then checked for NULL
  * and passed to SetLatch.
  */
-static void SetSharedLatch(void) {
-  Latch *latch = worker_state->shared_latch;
+static void SetSharedLatch(WorkerSlot *slot) {
+  Latch *latch = slot->latch;
   if (latch) SetLatch(latch);
 }
 
 PG_FUNCTION_INFO_V1(worker_restart);
 Datum worker_restart(__attribute__((unused)) PG_FUNCTION_ARGS) {
   bool result = DatumGetBool(DirectFunctionCall1(pg_reload_conf, (Datum)NULL)); // reload the config
-  pg_atomic_write_u32(&worker_state->got_restart, 1);
-  SetSharedLatch();
+  WorkerSlot *slot = &net_shared->slots[0];
+  pg_atomic_write_u32(&slot->got_restart, 1);
+  SetSharedLatch(slot);
   PG_RETURN_BOOL(result); // TODO is not necessary to return a bool here, but we do it to maintain
                           // backward compatibility
 }
 
-static void wait_until_state(WorkerState *ws, WorkerStatus expected_status) {
-  if (pg_atomic_read_u32(&ws->status) ==
+static void wait_until_state(WorkerSlot *slot, WorkerStatus expected_status) {
+  if (pg_atomic_read_u32(&slot->status) ==
       expected_status) // fast return without sleeping, in case condition is fulfilled
     return;
 
-  ConditionVariablePrepareToSleep(&ws->cv);
-  while (pg_atomic_read_u32(&ws->status) != expected_status) {
-    ConditionVariableSleep(&ws->cv, PG_WAIT_EXTENSION);
+  ConditionVariablePrepareToSleep(&net_shared->cv);
+  while (pg_atomic_read_u32(&slot->status) != expected_status) {
+    ConditionVariableSleep(&net_shared->cv, PG_WAIT_EXTENSION);
   }
   ConditionVariableCancelSleep();
 }
 
 PG_FUNCTION_INFO_V1(wait_until_running);
 Datum wait_until_running(__attribute__((unused)) PG_FUNCTION_ARGS) {
-  wait_until_state(worker_state, WS_RUNNING);
+  wait_until_state(&net_shared->slots[0], WS_RUNNING);
 
   PG_RETURN_VOID();
 }
@@ -123,13 +125,14 @@ static void wake_at_commit(XactEvent event, __attribute__((unused)) void *arg) {
   case XACT_EVENT_COMMIT:
   case XACT_EVENT_PARALLEL_COMMIT:
     if (wake_commit_cb_active) {
-      uint32 expected = 0;
-      bool   success  = pg_atomic_compare_exchange_u32(&worker_state->should_wake, &expected, 1);
+      WorkerSlot *slot     = &net_shared->slots[0];
+      uint32      expected = 0;
+      bool        success  = pg_atomic_compare_exchange_u32(&slot->should_wake, &expected, 1);
 
       if (success) {
         // only wake the worker on first put, so if many concurrent wakes come we only
         // wake once
-        SetSharedLatch();
+        SetSharedLatch(slot);
       }
 
       wake_commit_cb_active = false;
@@ -166,28 +169,28 @@ Datum wake(__attribute__((unused)) PG_FUNCTION_ARGS) {
 
 static void handle_sigterm(PG_SIGNAL_PARAMS) {
   int save_errno = errno;
-  pg_atomic_write_u32(&worker_state->got_restart, 1);
-  SetSharedLatch();
+  pg_atomic_write_u32(&my_slot->got_restart, 1);
+  SetSharedLatch(my_slot);
   errno = save_errno;
 }
 
 static void handle_sighup(PG_SIGNAL_PARAMS) {
   int save_errno = errno;
   got_sighup     = true;
-  SetSharedLatch();
+  SetSharedLatch(my_slot);
   errno = save_errno;
 }
 
 static void publish_state(WorkerStatus s) {
-  pg_atomic_write_u32(&worker_state->status, (uint32)s);
-  ConditionVariableBroadcast(&worker_state->cv);
+  pg_atomic_write_u32(&my_slot->status, (uint32)s);
+  ConditionVariableBroadcast(&net_shared->cv);
 }
 
 static void net_on_exit(__attribute__((unused)) int code, __attribute__((unused)) Datum arg) {
-  pg_atomic_write_u32(&worker_state->should_wake,
+  pg_atomic_write_u32(&my_slot->should_wake,
                       1); // ensure the remaining work will continue since we'll restart
 
-  worker_state->shared_latch = NULL;
+  my_slot->latch = NULL;
 
   if (curl_mhandle) {
     curl_multi_cleanup(curl_mhandle);
@@ -207,14 +210,12 @@ static void net_on_exit(__attribute__((unused)) int code, __attribute__((unused)
 static void wait_while_processing_interrupts(WorkerWait ww, bool *should_restart) {
   switch (ww) {
   case WORKER_WAIT_NO_TIMEOUT:
-    WaitLatch(worker_state->shared_latch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH, no_timeout,
-              PG_WAIT_EXTENSION);
-    ResetLatch(worker_state->shared_latch);
+    WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH, no_timeout, PG_WAIT_EXTENSION);
+    ResetLatch(MyLatch);
     break;
   case WORKER_WAIT_ONE_SECOND:
-    WaitLatch(worker_state->shared_latch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 1000,
-              PG_WAIT_EXTENSION);
-    ResetLatch(worker_state->shared_latch);
+    WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 1000, PG_WAIT_EXTENSION);
+    ResetLatch(MyLatch);
     break;
   }
 
@@ -225,7 +226,7 @@ static void wait_while_processing_interrupts(WorkerWait ww, bool *should_restart
     ProcessConfigFile(PGC_SIGHUP);
   }
 
-  if (pg_atomic_exchange_u32(&worker_state->got_restart, 0)) {
+  if (pg_atomic_exchange_u32(&my_slot->got_restart, 0)) {
     *should_restart = true;
   }
 }
@@ -278,7 +279,8 @@ static void unlock_extension(Oid ext_table_oids[static total_extension_tables]) 
 }
 
 void pg_net_worker(__attribute__((unused)) Datum main_arg) {
-  worker_state->shared_latch = &MyProc->procLatch;
+  my_slot        = &net_shared->slots[0];
+  my_slot->latch = &MyProc->procLatch;
   on_proc_exit(net_on_exit, 0);
 
   pqsignal(SIGTERM, handle_sigterm);
@@ -317,7 +319,7 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
   do {
 
     uint32 expected = 1;
-    if (!pg_atomic_compare_exchange_u32(&worker_state->should_wake, &expected, 0)) {
+    if (!pg_atomic_compare_exchange_u32(&my_slot->should_wake, &expected, 0)) {
       elog(DEBUG1, "pg_net worker waiting for wake");
       wait_while_processing_interrupts(WORKER_WAIT_NO_TIMEOUT, &worker_should_restart);
       continue;
@@ -562,7 +564,7 @@ static bool check_ttl(char **newval, __attribute__((unused)) void **extra,
 }
 
 static Size net_memsize(void) {
-  return MAXALIGN(sizeof(WorkerState));
+  return MAXALIGN(sizeof(NetShared));
 }
 
 #if PG15_GTE
@@ -580,15 +582,18 @@ static void net_shmem_startup(void) {
 
   LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
 
-  worker_state = ShmemInitStruct("pg_net worker state", sizeof(WorkerState), &found);
+  net_shared = ShmemInitStruct("pg_net worker state", sizeof(NetShared), &found);
 
   if (!found) {
-    pg_atomic_init_u32(&worker_state->got_restart, 0);
-    pg_atomic_init_u32(&worker_state->status, WS_NOT_YET);
-    pg_atomic_init_u32(&worker_state->should_wake, 1);
-    worker_state->shared_latch = NULL;
+    for (int i = 0; i < NET_MAX_DATABASES; i++) {
+      WorkerSlot *slot = &net_shared->slots[i];
+      pg_atomic_init_u32(&slot->got_restart, 0);
+      pg_atomic_init_u32(&slot->status, WS_NOT_YET);
+      pg_atomic_init_u32(&slot->should_wake, 1);
+      slot->latch = NULL;
+    }
 
-    ConditionVariableInit(&worker_state->cv);
+    ConditionVariableInit(&net_shared->cv);
   }
 
   LWLockRelease(AddinShmemInitLock);
