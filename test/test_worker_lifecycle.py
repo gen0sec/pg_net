@@ -173,6 +173,37 @@ def test_wait_until_running_waits_in_the_restarting_transaction(sess):
             assert after not in (None, before)
 
 
+def failure_exits():
+    return sum(
+        "pg_net" in line and "exited with exit code 1" in line
+        for line in server_log_text().splitlines()
+    )
+
+
+def test_wait_until_running_waits_for_a_restart_requested_during_another(sess):
+    """The first successor must leave too, although it settles with a restart pending"""
+    with psycopg.connect("dbname=postgres", autocommit=True) as conn:
+        conn.execute("set statement_timeout = '90s'")
+        conn.execute("select net.wait_until_running()")
+        exits = failure_exits()
+
+        first = connected_pid(conn)
+        conn.execute("select net.worker_restart()")
+        wait_until(
+            lambda: conn.execute(
+                "select count(*) from pg_stat_activity where pid = %s", (first,)
+            ).fetchone()[0],
+            lambda count: count == 0,
+            sleep_interval=0.01,
+            description="the first worker to leave",
+        )
+        conn.execute("select net.worker_restart()")
+        conn.execute("select net.wait_until_running()")
+
+        # the postmaster logs an exit before it starts the successor
+        assert failure_exits() - exits == 2
+
+
 def test_wait_until_running_returns_while_restarts_keep_coming(sess):
     with psycopg.connect("dbname=postgres", autocommit=True) as conn:
         conn.execute("set statement_timeout = '30s'")
