@@ -24,15 +24,15 @@ def stat_statements(sess, autocommit_sess):
     """
     Installs pg_stat_statements for a test, and drops it even when the test fails
 
-    The worker can still be on a pass started by the previous test, so wait until it's idle,
-    otherwise that pass is counted as queries of this test
+    The worker can still be restarting or on a pass started by the previous test, so wait until
+    it's idle, otherwise that pass is counted as queries of this test
     """
     skip_test_if_pg_is_old(sess)
 
+    wait_for_worker_state(autocommit_sess, "idle")
+
     sess.execute(text("create extension pg_stat_statements;"))
     sess.commit()
-
-    wait_for_worker_state(autocommit_sess, "idle")
 
     yield
 

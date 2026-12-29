@@ -156,12 +156,12 @@ def get_worker_state(autocommit_sess):
     """
 
     def fetch():
-        (state,) = autocommit_sess.execute(
+        # there's no row while the worker is restarting
+        return autocommit_sess.execute(
             text("""
             select state from pg_stat_activity where backend_type ilike '%pg_net%';
         """)
-        ).fetchone()
-        return state
+        ).scalar()
 
     return fetch
 
