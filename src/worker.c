@@ -30,6 +30,12 @@ typedef enum {
   WORKER_WAIT_ONE_SECOND,
 } WorkerWait;
 
+typedef enum {
+  EXTENSION_LOCKED,
+  EXTENSION_NOT_LOADED,
+  EXTENSION_LOCK_CONFLICT, // another session holds or waits for a lock on the tables
+} ExtensionLock;
+
 static WorkerState *worker_state            = NULL;
 static CURLM       *curl_mhandle            = NULL;
 static bool         curl_global_initialized = false;
@@ -224,11 +230,11 @@ static void wait_while_processing_interrupts(WorkerWait ww, bool *should_restart
   }
 }
 
-static bool is_extension_locked(Oid ext_table_oids[static total_extension_tables]) {
+static ExtensionLock lock_extension(Oid ext_table_oids[static total_extension_tables]) {
   Oid net_oid = get_namespace_oid("net", true);
 
   if (!OidIsValid(net_oid)) {
-    return false;
+    return EXTENSION_NOT_LOADED;
   }
 
   Oid queue_oid = get_relname_relid("http_request_queue", net_oid);
@@ -246,7 +252,7 @@ static bool is_extension_locked(Oid ext_table_oids[static total_extension_tables
                    "request processing"),
             errhint("The schema \"net\" might be used by another extension or be left over from a "
                     "partially dropped pg_net installation."));
-    return false;
+    return EXTENSION_NOT_LOADED;
   }
 
   bool is_locked = ConditionalLockRelationOid(queue_oid, AccessShareLock) &&
@@ -257,7 +263,7 @@ static bool is_extension_locked(Oid ext_table_oids[static total_extension_tables
     ext_table_oids[1] = resp_oid;
   }
 
-  return is_locked;
+  return is_locked ? EXTENSION_LOCKED : EXTENSION_LOCK_CONFLICT;
 }
 
 // The worker queries columns added on 0.21.0, when they're missing the extension was not updated
@@ -324,19 +330,34 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
     bool   scheduled_requests = false;
     bool   extension_outdated = false;
     bool   warned_on_outdated = false;
+    bool   lock_conflict      = false;
 
     do {
+      lock_conflict = false;
+
       SetCurrentStatementStartTimestamp();
       StartTransactionCommand();
       PushActiveSnapshot(GetTransactionSnapshot());
 
       Oid ext_table_oids[total_extension_tables];
 
-      if (!is_extension_locked(ext_table_oids)) {
+      ExtensionLock extension_lock = lock_extension(ext_table_oids);
+
+      if (extension_lock == EXTENSION_NOT_LOADED) {
         elog(DEBUG1, "pg_net extension not loaded");
         PopActiveSnapshot();
         AbortCurrentTransaction();
         break;
+      }
+
+      if (extension_lock == EXTENSION_LOCK_CONFLICT) {
+        elog(DEBUG1, "pg_net extension tables are locked, retrying");
+        lock_conflict = true;
+        PopActiveSnapshot();
+        AbortCurrentTransaction(); // releases the first lock if only the second one failed
+
+        wait_while_processing_interrupts(WORKER_WAIT_ONE_SECOND, &worker_should_restart);
+        continue;
       }
 
       extension_outdated = is_extension_outdated(ext_table_oids[0]);
@@ -484,8 +505,9 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
       // slow down queue processing to avoid using too much CPU
       wait_while_processing_interrupts(WORKER_WAIT_ONE_SECOND, &worker_should_restart);
 
-    } while (!worker_should_restart && (requests_consumed > 0 || expired_responses > 0 ||
-                                        scheduled_requests || extension_outdated));
+    } while (!worker_should_restart &&
+             (lock_conflict || requests_consumed > 0 || expired_responses > 0 ||
+              scheduled_requests || extension_outdated));
 
     // Inner loop drained; back to waiting for the next wake.
     pgstat_report_activity(STATE_IDLE, NULL);
