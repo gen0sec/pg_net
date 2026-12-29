@@ -37,7 +37,7 @@ typedef struct {
 
 typedef struct {
   slock_t           mutex; // for claiming slots and database names
-  ConditionVariable cv; // required to publish the state of the workers to other backends
+  ConditionVariable cv;    // required to publish the state of the workers to other backends
   WorkerSlot        slots[NET_MAX_DATABASES];
 } NetShared;
 
