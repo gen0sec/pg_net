@@ -4,6 +4,7 @@ import contextlib
 import os
 import signal
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -840,3 +841,47 @@ def test_no_warning_while_the_workers_restart_and_wait_for_each_other(new_databa
         description="the workers of the reordered list",
     )
     wait_for_response("postgres", slow)
+
+
+def test_no_warning_when_a_restart_is_asked_for_before_the_list_is_published(
+    new_database,
+):
+    added = new_database()
+    serve_idle("postgres")
+    set_list(f"postgres, {added}")  # written, the postmaster has not read it yet
+    old = dict(workers())["postgres"]
+
+    # an open connection: nothing else may start while the new worker is looked for
+    with psycopg.connect(dbname="postgres", autocommit=True) as conn:
+        postmaster = (data_directory() / "postmaster.pid").read_text().split()[0]
+        children = Path(f"/proc/{postmaster}/task/{postmaster}/children")
+        before = set(children.read_text().split())
+        conn.execute("select pg_terminate_backend(%s)", (old,))
+
+        deadline = time.monotonic() + 30
+        forked = set()
+        while not forked and time.monotonic() < deadline:
+            forked = set(children.read_text().split()) - before
+        assert forked, "no new worker"
+
+        # hold the worker with the old list until the restart has been asked for
+        pid = int(forked.pop())
+        os.kill(pid, signal.SIGSTOP)
+        resume = threading.Timer(10, os.kill, (pid, signal.SIGCONT))
+        resume.start()
+        try:
+            conn.execute("select net.worker_restart()")
+        finally:
+            resume.cancel()
+            os.kill(pid, signal.SIGCONT)
+
+    def added_database_workers():
+        assert wake_notices(added) == []
+        return worker_databases()
+
+    wait_until(
+        added_database_workers,
+        lambda databases: sorted(databases) == sorted(["postgres", added]),
+        timeout=90,
+        description="a worker for the added database",
+    )

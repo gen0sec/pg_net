@@ -45,7 +45,7 @@ typedef struct {
 
   // the list the first worker last read, under mutex
   bool   list_read;
-  uint32 list_restarts; // the restarts it had been asked for by then
+  uint32 list_restarts; // the restarts it was read after
   int    nlisted;
   char   listed[NET_MAX_DATABASES][NAMEDATALEN];
 } NetShared;

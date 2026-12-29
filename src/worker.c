@@ -265,7 +265,7 @@ static void warn_if_unlisted(void) {
   if (warned || find_database_slot()) return;
 
   const char *database = get_database_name(MyDatabaseId);
-  if (!is_unlisted(database)) return;
+  if (!database || !is_unlisted(database)) return;
 
   ereport(WARNING,
           errmsg("database \"%s\" has no pg_net worker, queued requests are not sent", database),
@@ -543,7 +543,8 @@ static void publish_list(List *databases) {
   net_shared->nlisted = list_length(databases);
   for (int i = 0; i < net_shared->nlisted; i++)
     strlcpy(net_shared->listed[i], list_nth(databases, i), NAMEDATALEN);
-  net_shared->list_restarts = pg_atomic_read_u32(&my_slot->restarts);
+  // the list is as old as this process, a restart asked for since its fork does not count
+  net_shared->list_restarts = pg_atomic_read_u32(&my_slot->restarts_taken);
   net_shared->list_read     = true;
   SpinLockRelease(&net_shared->mutex);
 }
