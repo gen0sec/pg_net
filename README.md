@@ -156,7 +156,23 @@ Updating from a version before 0.21.0 drops and recreates `net.http_get`, `net.h
 - Custom grants and revokes on them are lost, as are `ALTER FUNCTION` settings. They must be applied again. `PUBLIC` can execute the new functions, even where that was revoked before, unless `ALTER DEFAULT PRIVILEGES` says otherwise.
 - Any object that depends on one of them makes the update fail, such as a view, a materialized view, a column default or a `BEGIN ATOMIC` function. Drop it first and create it again afterwards.
 
-Updating to 0.22.0 also resets the `ALTER FUNCTION` settings of `net.http_collect_response`, `net._http_collect_response` and `net.check_worker_is_up`; grants on these three are kept.
+Updating to 0.22.0 also resets the `ALTER FUNCTION` settings of `net.http_get`, `net.http_post`, `net.http_delete`, `net.http_collect_response`, `net.check_worker_is_up` and of the internal functions `net._http_collect_response`, `net._await_response` and `net._with_idempotency_key`. An update from 0.21.0 keeps the grants on them.
+
+The update locks both `net` tables. It can report a deadlock when another transaction reads `net._http_response` and then makes a request. Nothing is changed in that case, run it again.
+
+Since 0.22.0, only the owner of `net.http_request_queue` and `net._http_response`, and roles with an explicit grant, can create triggers on these tables. A trigger on them runs with the rights of the background worker, or of whoever makes a request.
+
+This applies to each database once `alter extension pg_net update;` has run in it.
+
+The update therefore disables every trigger on these two tables, also those of an administrator, and prints a warning for each one. Review the function, the condition and the arguments of a trigger before you enable it again:
+
+```sql
+-- the disabled triggers
+select tgrelid::regclass, pg_get_triggerdef(oid) from pg_trigger
+where tgrelid in ('net.http_request_queue'::regclass, 'net._http_response'::regclass) and tgenabled = 'D';
+
+alter table net._http_response enable trigger <trigger_name>;
+```
 
 From 0.22.0, `pg_net.database_name` is a list. A database name that contains a space or a comma, or that starts with a double quote, must be double-quoted. Without the quotes, a comma separates two names. A space inside an unquoted name, or an unmatched quote, makes the value invalid: at server start `postgres` is used instead, and the server log shows a warning.
 
