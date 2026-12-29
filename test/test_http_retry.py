@@ -358,7 +358,7 @@ def test_honors_the_retry_after_header(sess, autocommit_sess):
             text(
                 f"""
             select net.http_get(
-                'http://127.0.0.1:{flaky_port}/always?key=retry-after&fail=1&status=429&retry_after=1',
+                'http://127.0.0.1:{flaky_port}/always?key=retry-after&fail=1&status=429&retry_after=3',
                 max_retries := 1
             );
         """
@@ -373,7 +373,7 @@ def test_honors_the_retry_after_header(sess, autocommit_sess):
 
         assert response["status_code"] == 200
         assert retry_row(sess, request_id)["attempts"] == 2
-        assert elapsed < 60
+        assert 2.5 < elapsed < 30
     finally:
         autocommit_sess.execute(
             text("alter system reset pg_net.retry_base_delay_milliseconds")
@@ -550,7 +550,7 @@ def test_honors_the_retry_after_of_the_final_redirect_hop(sess, long_backoff):
         text(
             f"""
         select net.http_get(
-            'http://127.0.0.1:{flaky_port}/redirect?key=redirected&fail=1&status=429&retry_after=1',
+            'http://127.0.0.1:{flaky_port}/redirect?key=redirected&fail=1&status=429&retry_after=3',
             max_retries := 1
         );
     """
@@ -564,7 +564,7 @@ def test_honors_the_retry_after_of_the_final_redirect_hop(sess, long_backoff):
     assert response["status_code"] == 200
     assert retry_row(sess, request_id)["attempts"] == 2
     # the first hop asks for 300 seconds, capped by retry_max_delay_milliseconds to 60
-    assert time.monotonic() - started < 30
+    assert 2.5 < time.monotonic() - started < 30
 
 
 def test_every_attempt_keeps_the_user_agent_and_idempotency_key(sess):
