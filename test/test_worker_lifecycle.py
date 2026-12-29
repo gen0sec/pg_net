@@ -4,6 +4,7 @@ import signal
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import psycopg
@@ -142,18 +143,22 @@ def restarting_over_and_over():
     stop = threading.Event()
 
     def restart_until_stopped():
+        sent = 0
         with psycopg.connect("dbname=postgres", autocommit=True) as conn:
             while not stop.is_set():
                 conn.execute("select net.worker_restart()")
+                sent += 1
                 stop.wait(0.2)
+        return sent
 
-    thread = threading.Thread(target=restart_until_stopped)
-    thread.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        thread.join()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        restarts = pool.submit(restart_until_stopped)
+        try:
+            yield
+        finally:
+            stop.set()
+        # raises what the thread raised
+        assert restarts.result() > 1
 
 
 def test_wait_until_running_waits_for_the_restart(sess):
