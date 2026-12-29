@@ -885,3 +885,80 @@ def test_no_warning_when_a_restart_is_asked_for_before_the_list_is_published(
         timeout=90,
         description="a worker for the added database",
     )
+
+
+def test_no_warning_while_a_terminated_worker_finishes_its_batch(new_database):
+    added = new_database()
+    serve_idle("postgres")
+    slow = request("postgres", url=f"{OK_URL}&delay=4")
+    time.sleep(1)
+
+    set_list(f"postgres, {added}")
+    query("select pg_reload_conf()")
+    old = dict(workers())["postgres"]
+    query("select pg_terminate_backend(%s)", (old,))
+
+    # the worker is on its way out, its successor will read the new list
+    assert wake_notices(added) == []
+    assert dict(workers())["postgres"] == old
+    wait_for_response("postgres", slow)
+
+
+def test_no_warning_while_a_new_database_waits_for_its_worker(new_database):
+    left, added = new_database(), new_database()
+    serve("postgres", left)
+
+    # only the second worker restarts, so the first one keeps its list
+    set_list(f"postgres, {added}")
+    query("select pg_reload_conf()")
+    query("select pg_terminate_backend(%s)", (dict(workers())[left],))
+    wait_until(
+        worker_databases,
+        lambda databases: added in databases,
+        timeout=90,
+        description="a worker for the added database",
+    )
+
+    old = dict(workers())[added]
+    query("select pg_terminate_backend(%s, 5000)", (old,))
+
+    def added_database_worker():
+        assert wake_notices(added) == []
+        return dict(workers()).get(added)
+
+    wait_until(
+        added_database_worker,
+        lambda pid: pid not in (None, old),
+        timeout=90,
+        description="a new worker for the added database",
+    )
+
+
+def test_no_warning_on_a_standby(new_database, tmp_path):
+    unlisted = new_database()
+    serve("postgres")
+    standby = tmp_path / "standby"
+    subprocess.run(["pg_basebackup", "-D", standby, "-R", "-c", "fast"], check=True)
+
+    def pg_ctl(*args):
+        subprocess.run(
+            ["pg_ctl", *args, "-w", "-D", standby],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+    options = f"-p 5499 -k {tmp_path} -c listen_addresses= -c logging_collector=off"
+    pg_ctl("start", "-l", tmp_path / "standby.log", "-o", options)
+    try:
+        notices = []
+        with psycopg.connect(
+            host=str(tmp_path), port=5499, dbname=unlisted, autocommit=True
+        ) as conn:
+            conn.add_notice_handler(lambda diag: notices.append(diag.message_primary))
+            assert conn.execute("select pg_is_in_recovery()").fetchone()[0]
+            conn.execute("select net.wake()")
+
+        # no worker runs there, so no list is known
+        assert notices == []
+    finally:
+        pg_ctl("stop", "-m", "immediate")
