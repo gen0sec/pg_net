@@ -1,7 +1,7 @@
 import time
 import pytest
 from sqlalchemy import text
-from common import http_requests
+from common import http_requests, wait_for_worker_state
 
 
 def skip_test_if_pg_is_old(sess):
@@ -19,28 +19,26 @@ def skip_test_if_pg_is_old(sess):
         )
 
 
-def create_pg_stat_statement(sess):
-    sess.execute(
-        text(
-            """
-        create extension pg_stat_statements;
+@pytest.fixture
+def stat_statements(sess, autocommit_sess):
     """
-        )
-    )
+    Installs pg_stat_statements for a test, and drops it even when the test fails
 
+    The worker can still be on a pass started by the previous test, so wait until it's idle,
+    otherwise that pass is counted as queries of this test
+    """
+    skip_test_if_pg_is_old(sess)
+
+    sess.execute(text("create extension pg_stat_statements;"))
     sess.commit()
 
+    wait_for_worker_state(autocommit_sess, "idle")
 
-def drop_pg_stat_statement(sess):
-    sess.execute(
-        text(
-            """
-        select pg_stat_statements_reset();
-        drop extension pg_stat_statements;
-    """
-        )
-    )
+    yield
 
+    sess.rollback()
+    sess.execute(text("select pg_stat_statements_reset();"))
+    sess.execute(text("drop extension pg_stat_statements;"))
     sess.commit()
 
 
@@ -60,15 +58,11 @@ def get_worker_query_count(sess):
     return count
 
 
-def test_query_stat_statements(sess):
+def test_query_stat_statements(sess, stat_statements):
     """
     Check that the background worker doesn't execute
     queries when no new requests arrive
     """
-
-    skip_test_if_pg_is_old(sess)
-
-    create_pg_stat_statement(sess)
 
     old_calls = get_worker_query_count(sess)
 
@@ -79,21 +73,12 @@ def test_query_stat_statements(sess):
 
     assert new_calls == old_calls
 
-    drop_pg_stat_statement(sess)
 
-
-def test_wakes_at_commit_time(sess):
+def test_wakes_at_commit_time(sess, stat_statements):
     """
     Check that the background worker only does one wake at
     commit time, avoiding unnecessary wakes and work
     """
-
-    skip_test_if_pg_is_old(sess)
-
-    create_pg_stat_statement(sess)
-
-    # wait for initial queries
-    time.sleep(1)
 
     initial_calls = get_worker_query_count(sess)
 
@@ -134,5 +119,3 @@ def test_wakes_at_commit_time(sess):
     rollback_calls = get_worker_query_count(sess)
 
     assert rollback_calls == commit_calls
-
-    drop_pg_stat_statement(sess)
