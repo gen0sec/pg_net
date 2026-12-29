@@ -1,6 +1,7 @@
 import contextlib
 import os
 import signal
+import subprocess
 import threading
 import time
 import uuid
@@ -496,3 +497,76 @@ def test_requests_left_on_the_queue_by_a_restart_are_processed(
     restart(autocommit_sess)
 
     wait_for_responses(autocommit_sess, request_ids, len(request_ids))
+
+
+@pytest.fixture
+def stale_postmaster(tmp_path):
+    """A server whose postmaster never wakes up for the restart of a worker on its own"""
+
+    def execute(query):
+        with psycopg.connect("dbname=postgres", autocommit=True) as conn:
+            cursor = conn.execute(query)
+            return cursor.fetchone()[0] if cursor.description else None
+
+    if int(execute("show server_version_num")) >= 160000:
+        pytest.skip("PostgreSQL 16 and newer do not miss the exit of a worker")
+    if not Path("/proc/self/maps").exists():
+        pytest.skip("needs LD_PRELOAD")
+
+    source = Path(__file__).parent / "fixtures" / "stale_select.c"
+    library = tmp_path / "stale_select.so"
+    subprocess.run(
+        ["cc", "-shared", "-fPIC", "-o", library, source, "-ldl"], check=True
+    )
+    data_directory = Path(execute("show data_directory"))
+    bindir = execute("select setting from pg_config where name = 'BINDIR'")
+
+    def restart_server(**environment):
+        subprocess.run(
+            [f"{bindir}/pg_ctl", "restart", "-w", "-m", "fast"]
+            + ["-D", data_directory, "-l", tmp_path / "pg_ctl.log"],
+            check=True,
+            env={**os.environ, **environment},
+            stdout=subprocess.DEVNULL,
+        )
+        pid = (data_directory / "postmaster.pid").read_text().split()[0]
+        return str(library) in Path(f"/proc/{pid}/maps").read_text()
+
+    # its launcher would wake the postmaster
+    execute("alter system set autovacuum = off")
+    try:
+        assert restart_server(LD_PRELOAD=str(library))
+        yield
+    finally:
+        execute("alter system reset autovacuum")
+        assert not restart_server()
+        execute("drop extension if exists pg_net cascade")
+
+
+def test_a_missed_worker_exit_does_not_delay_the_restart(stale_postmaster):
+    # no new connections from here on, they would wake the postmaster
+    with psycopg.connect("dbname=postgres", autocommit=True) as conn:
+        conn.execute("create extension if not exists pg_net")
+        # far less than the minute the postmaster sleeps
+        conn.execute("set statement_timeout = '20s'")
+        conn.execute("select net.wait_until_running()")
+
+        for _ in range(2):
+            before, after = restart_and_wait(conn)
+            assert after not in (None, before)
+
+        for _ in range(2):
+            conn.execute("select net.worker_restart()")
+            # let the old worker exit and its restart delay pass
+            time.sleep(1.5)
+            request = conn.execute(
+                "select net.http_get('http://localhost:8080/pathological?status=200')"
+            ).fetchone()[0]
+            wait_until(
+                lambda request=request: conn.execute(
+                    "select count(*) from net._http_response where id = %s", (request,)
+                ).fetchone()[0],
+                lambda count: count == 1,
+                timeout=20,
+                description="the restarted worker to send the request",
+            )
