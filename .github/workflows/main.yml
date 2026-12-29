@@ -9,11 +9,50 @@ on:
     branches: [master]
 
 jobs:
-  common-extension-workflows:
-    uses: supabase/xpg/.github/workflows/reusable_extension_ci.yml@cdd0d94202d9b549b2807043f67ded939574cbe1 # v2.8.0
-    with:
-      linux-runner: blacksmith-4vcpu-ubuntu-2404
-      macos-runner: blacksmith-6vcpu-macos-26
+  # The Linux jobs of upstream's reusable workflow (supabase/xpg reusable_extension_ci.yml, v2.8.0),
+  # which can't run without its macOS job.
+  test:
+    # Ubicloud: the repository is public, and self-hosted runners do not take public repositories.
+    runs-on: ubicloud-standard-4
+    strategy:
+      fail-fast: false
+      matrix:
+        pg-version: ["14", "15", "16", "17", "18", "19"]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@c134e4c9e34bac6cab09cf239815f9339aaaf84e # v31.5.1
+
+      - name: Use Cachix Cache
+        uses: cachix/cachix-action@3ba601ff5bbb07c7220846facfa2cd81eeee15a1 # v16
+        with:
+          name: nxpg
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Build
+        run: nix develop --command xpg --cassert -v ${{ matrix.pg-version }} build
+
+      - name: Run tests
+        run: nix develop --command xpg --cassert -v ${{ matrix.pg-version }} test
+
+  coverage:
+    # Ubicloud: the repository is public, and self-hosted runners do not take public repositories.
+    runs-on: ubicloud-standard-4
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@c134e4c9e34bac6cab09cf239815f9339aaaf84e # v31.5.1
+
+      - name: Use Cachix Cache
+        uses: cachix/cachix-action@3ba601ff5bbb07c7220846facfa2cd81eeee15a1 # v16
+        with:
+          name: nxpg
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Coverage
+        run: nix develop --command xpg -v 17 coverage
 
   loadtest:
     runs-on: ubuntu-latest

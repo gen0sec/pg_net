@@ -4,7 +4,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from common import collect_response_sync, http_request, wait_until
+from common import (
+    collect_response_sync,
+    http_request,
+    restart_worker,
+    wait_until,
+)
 from sqlalchemy import text
 
 # ports of the servers this module starts, they only need to not clash with the nginx one
@@ -676,8 +681,22 @@ def test_a_retry_over_the_lowered_max_timeout_is_rejected(sess, autocommit_sess)
 
 def test_requests_wait_for_the_extension_to_be_updated(sess, autocommit_sess):
     """a library newer than the extension leaves requests on the queue until the update"""
+
+    def worker_process():
+        return autocommit_sess.execute(
+            text("""
+            select pid, backend_start from pg_stat_activity
+            where backend_type ilike '%pg_net%';
+        """)
+        ).fetchall()
+
+    # a restart left over from an earlier test must not show up as a crash below
+    restart_worker(autocommit_sess)
+
     autocommit_sess.execute(text("drop extension pg_net cascade"))
     autocommit_sess.execute(text("create extension pg_net version '0.20.6'"))
+
+    worker_before = worker_process()
 
     request_id = http_request(
         sess,
@@ -690,6 +709,8 @@ def test_requests_wait_for_the_extension_to_be_updated(sess, autocommit_sess):
 
     time.sleep(2.5)
 
+    # a worker that fails on the old schema is restarted and leaves the queue intact too
+    assert worker_process() == worker_before
     assert queue_length(sess, request_id) == 1
     assert request_count("outdated") == 0
     sess.rollback()
