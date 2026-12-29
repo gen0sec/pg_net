@@ -28,6 +28,7 @@ typedef struct {
   pg_atomic_uint32 should_wake;
   pg_atomic_uint32 status;
   pg_atomic_uint32 connect_failures; // consecutive failed connects
+  pg_atomic_uint32 dboid;            // of the database the owner serves, InvalidOid if none
   pg_atomic_uint32 pid;              // of the process that owns the slot, 0 if none does
   pg_atomic_uint32 registered;       // the postmaster knows a worker for this slot
   Latch *volatile latch;

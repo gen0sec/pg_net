@@ -11,6 +11,8 @@ import psycopg
 import pytest
 from cluster import server_log_text
 from common import wait_until
+from test_http_retry import request_count
+from test_http_retry import serve as serve_flaky
 
 BAD_VALUE = 'invalid value for parameter "pg_net.database_name"'
 SYNTAX = "List syntax is invalid."
@@ -20,6 +22,9 @@ TOO_MANY = "At most 32 databases can be listed."
 LONG_NAME = "x" * 64
 
 OK_URL = "http://localhost:8080/pathological?status=200"
+
+# only needs to not clash with the other servers of the tests
+RETRY_PORT = 8093
 
 
 def names(count):
@@ -121,8 +126,21 @@ def serve(*databases, processes=None):
     restart_workers(*databases, processes=processes)
 
 
-def request(database, url=OK_URL):
-    return value("select net.http_get(%s)", (url,), dbname=database)
+def serve_idle(*databases):
+    """
+    Also gives the workers time to finish the scan that every start makes, so
+    that only a wake can deliver what is requested afterwards
+    """
+    serve(*databases)
+    time.sleep(2)
+
+
+def request(database, url=OK_URL, max_retries=0):
+    return value(
+        "select net.http_get(%s, max_retries := %s)",
+        (url, max_retries),
+        dbname=database,
+    )
 
 
 def wait_for_response(database, request_id, timeout=30):
@@ -259,6 +277,18 @@ def test_each_listed_database_gets_its_own_worker(new_database):
     serve("postgres", first, second)
 
 
+def test_request_committed_while_the_worker_is_down_is_processed(new_database):
+    other = new_database()
+    serve("postgres", other)
+
+    for _ in range(10):
+        pid = dict(workers())[other]
+        query("select pg_terminate_backend(%s, 10000)", (pid,))
+
+        wait_for_response(other, request(other), timeout=10)
+        wait_for_workers("postgres", other, gone={pid})
+
+
 def test_list_grows_without_postmaster_restart(new_database):
     other = new_database()
     started = value("select pg_postmaster_start_time()")
@@ -276,6 +306,66 @@ def test_quoted_and_spaced_names_parse(new_database):
     set_list(f' "{spaced}" , "{comma}",postgres ')
 
     restart_workers(spaced, comma, "postgres")
+
+
+def test_requests_complete_in_their_own_database(new_database):
+    other = new_database()
+    serve_idle("postgres", other)
+
+    sent = {database: [] for database in [other, "postgres"]}
+    for database in [other, "postgres", other, other]:
+        sent[database].append(request(database))
+
+    for database, request_ids in sent.items():
+        for request_id in request_ids:
+            wait_for_response(database, request_id, timeout=10)
+        rows = query("select id from net._http_response order by id", dbname=database)
+        assert rows == [(request_id,) for request_id in request_ids]
+
+
+@pytest.fixture
+def flaky_url():
+    server = serve_flaky(RETRY_PORT)
+    yield f"http://127.0.0.1:{RETRY_PORT}/flaky"
+    server.shutdown()
+    server.server_close()
+
+
+def test_retries_work_in_both_databases(new_database, flaky_url):
+    other = new_database()
+    serve_idle("postgres", other)
+
+    sent = {}
+    for database in ["postgres", other]:
+        key = unique("retry")
+        url = f"{flaky_url}?key={key}&fail=2"
+        sent[database] = key, request(database, url, max_retries=2)
+
+    for database, (key, request_id) in sent.items():
+        wait_for_response(database, request_id)
+        attempts = value(
+            "select attempts from net._http_response where id = %s",
+            (request_id,),
+            dbname=database,
+        )
+        assert attempts == 3
+        assert request_count(key) == 3
+
+
+def test_stalled_database_does_not_delay_the_other(new_database):
+    other = new_database()
+    serve_idle("postgres", other)
+
+    with psycopg.connect(dbname="postgres") as holder:
+        holder.execute("lock table net._http_response in access exclusive mode")
+        stalled = request("postgres")
+
+        wait_for_response(other, request(other), timeout=10)
+        assert queue_length("postgres") == 1
+
+        holder.rollback()
+
+    wait_for_response("postgres", stalled, timeout=10)
 
 
 def test_killed_worker_does_not_affect_the_other(new_database):

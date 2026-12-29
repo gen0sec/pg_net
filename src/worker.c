@@ -148,6 +148,24 @@ Datum wait_until_running(__attribute__((unused)) PG_FUNCTION_ARGS) {
   PG_RETURN_VOID();
 }
 
+// the slot of the worker connected to this backend's database, NULL if there is none
+static WorkerSlot *find_database_slot(void) {
+  static int cached = 0;
+
+  // a worker publishes its database before its first scan, which sees what was committed earlier
+  pg_memory_barrier();
+
+  for (int n = 0; n < NET_MAX_DATABASES; n++) {
+    int i = (cached + n) % NET_MAX_DATABASES;
+    if (pg_atomic_read_u32(&net_shared->slots[i].dboid) == MyDatabaseId) {
+      cached = i;
+      return &net_shared->slots[i];
+    }
+  }
+
+  return NULL;
+}
+
 // only wake at commit time to prevent excessive and unnecessary wakes.
 // e.g only one wake when doing `select
 // net.http_get('http://localhost:8080/pathological?status=200') from generate_series(1,100000);`
@@ -158,9 +176,9 @@ static void wake_at_commit(XactEvent event, __attribute__((unused)) void *arg) {
   case XACT_EVENT_COMMIT:
   case XACT_EVENT_PARALLEL_COMMIT:
     if (wake_commit_cb_active) {
-      WorkerSlot *slot     = &net_shared->slots[0];
+      WorkerSlot *slot     = find_database_slot();
       uint32      expected = 0;
-      bool        success  = pg_atomic_compare_exchange_u32(&slot->should_wake, &expected, 1);
+      bool success = slot && pg_atomic_compare_exchange_u32(&slot->should_wake, &expected, 1);
 
       if (success) {
         // only wake the worker on first put, so if many concurrent wakes come we only
@@ -239,6 +257,7 @@ static void net_before_shmem_exit(__attribute__((unused)) int   code,
 static void net_on_exit(__attribute__((unused)) int code, __attribute__((unused)) Datum arg) {
   if (!my_slot) return;
 
+  pg_atomic_write_u32(&my_slot->dboid, InvalidOid);
   pg_atomic_write_u32(&my_slot->should_wake,
                       1); // ensure the remaining work will continue since we'll restart
 
@@ -552,6 +571,8 @@ void pg_net_worker(Datum main_arg) {
   BackgroundWorkerInitializeConnection(database_name, guc_username, 0);
   connecting = false;
   pg_atomic_write_u32(&my_slot->connect_failures, 0);
+  // an exchange is a full barrier, a commit from now on either finds this slot or is scanned
+  pg_atomic_exchange_u32(&my_slot->dboid, MyDatabaseId);
 
   pgstat_report_appname("pg_net " EXTVERSION); // set appname for pg_stat_activity
 
@@ -870,6 +891,7 @@ static void net_shmem_startup(void) {
       pg_atomic_init_u32(&slot->got_restart, 0);
       pg_atomic_init_u32(&slot->status, WS_NOT_YET);
       pg_atomic_init_u32(&slot->connect_failures, 0);
+      pg_atomic_init_u32(&slot->dboid, InvalidOid);
       pg_atomic_init_u32(&slot->should_wake, 1);
       pg_atomic_init_u32(&slot->pid, 0);
       pg_atomic_init_u32(&slot->registered, i == 0); // the static worker
