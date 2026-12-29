@@ -43,7 +43,10 @@ static bool        curl_global_initialized = false;
 
 static const int    curl_handle_event_timeout_ms = 1000;
 static const int    net_worker_restart_time_sec  = 1;
+static const int    net_max_backoff_sec          = 60;
+static const uint32 net_max_connect_failures     = 16; // keeps the backoff shift in range
 static const long   no_timeout                   = -1L;
+static bool         connecting                   = false;
 static bool         wake_commit_cb_active        = false;
 static bool         wake_commit_cb_registered    = false;
 static const size_t total_extension_tables       = 2;
@@ -90,27 +93,34 @@ PG_FUNCTION_INFO_V1(worker_restart);
 Datum worker_restart(__attribute__((unused)) PG_FUNCTION_ARGS) {
   bool result = DatumGetBool(DirectFunctionCall1(pg_reload_conf, (Datum)NULL)); // reload the config
   WorkerSlot *slot = &net_shared->slots[0];
+  pg_atomic_write_u32(&slot->connect_failures, 0);
   pg_atomic_write_u32(&slot->got_restart, 1);
   SetSharedLatch(slot);
   PG_RETURN_BOOL(result); // TODO is not necessary to return a bool here, but we do it to maintain
                           // backward compatibility
 }
 
-static void wait_until_state(WorkerSlot *slot, WorkerStatus expected_status) {
-  if (pg_atomic_read_u32(&slot->status) ==
-      expected_status) // fast return without sleeping, in case condition is fulfilled
+// running, or unable to connect until something changes
+static bool is_settled(WorkerSlot *slot) {
+  uint32 status = pg_atomic_read_u32(&slot->status);
+  return status == WS_RUNNING || status == WS_UNAVAILABLE;
+}
+
+static void wait_until_settled(WorkerSlot *slot) {
+  if (is_settled(slot)) // fast return without sleeping, in case condition is fulfilled
     return;
 
   ConditionVariablePrepareToSleep(&net_shared->cv);
-  while (pg_atomic_read_u32(&slot->status) != expected_status) {
-    ConditionVariableSleep(&net_shared->cv, PG_WAIT_EXTENSION);
+  while (!is_settled(slot)) {
+    // the timeout bounds the cost of a missed broadcast
+    ConditionVariableTimedSleep(&net_shared->cv, 1000, PG_WAIT_EXTENSION);
   }
   ConditionVariableCancelSleep();
 }
 
 PG_FUNCTION_INFO_V1(wait_until_running);
 Datum wait_until_running(__attribute__((unused)) PG_FUNCTION_ARGS) {
-  wait_until_state(&net_shared->slots[0], WS_RUNNING);
+  wait_until_settled(&net_shared->slots[0]);
 
   PG_RETURN_VOID();
 }
@@ -186,6 +196,21 @@ static void publish_state(WorkerStatus s) {
   ConditionVariableBroadcast(&net_shared->cv);
 }
 
+// Runs on every exit, a FATAL included, while the process can still broadcast
+static void net_before_shmem_exit(__attribute__((unused)) int   code,
+                                  __attribute__((unused)) Datum arg) {
+  uint32 failures = pg_atomic_read_u32(&my_slot->connect_failures);
+  if (connecting && failures < net_max_connect_failures)
+    // loses against a concurrent reset by net.worker_restart()
+    pg_atomic_compare_exchange_u32(&my_slot->connect_failures, &failures, failures + 1);
+
+  // the next process is the restart, a flag left set would make it skip its wait
+  if (connecting) pg_atomic_write_u32(&my_slot->got_restart, 0);
+
+  // also when terminated while it waits to connect again
+  publish_state(connecting || failures > 0 ? WS_UNAVAILABLE : WS_EXITED);
+}
+
 static void net_on_exit(__attribute__((unused)) int code, __attribute__((unused)) Datum arg) {
   pg_atomic_write_u32(&my_slot->should_wake,
                       1); // ensure the remaining work will continue since we'll restart
@@ -229,6 +254,35 @@ static void wait_while_processing_interrupts(WorkerWait ww, bool *should_restart
   if (pg_atomic_exchange_u32(&my_slot->got_restart, 0)) {
     *should_restart = true;
   }
+}
+
+// A failed connect is FATAL, so the wait before the next attempt happens in the next process.
+static void wait_before_connecting(void) {
+  // Leave a pending restart to the main loop, which first processes a batch. Exiting here would
+  // stop all processing while restarts keep coming.
+  if (pg_atomic_read_u32(&my_slot->got_restart)) return;
+
+  bool   should_restart = false;
+  uint32 failures       = pg_atomic_read_u32(&my_slot->connect_failures);
+
+  // the postmaster's restart delay already covers the start of each interval
+  double wait_ms = 0;
+  if (failures > 0)
+    wait_ms = (Min(net_max_backoff_sec, 1 << Min(failures - 1, 6)) - net_worker_restart_time_sec) *
+              1000.0;
+
+  instr_time start, elapsed;
+  INSTR_TIME_SET_CURRENT(start);
+  elapsed = start;
+  INSTR_TIME_SUBTRACT(elapsed, start);
+
+  while (!should_restart && INSTR_TIME_GET_MILLISEC(elapsed) < wait_ms) {
+    wait_while_processing_interrupts(WORKER_WAIT_ONE_SECOND, &should_restart);
+    INSTR_TIME_SET_CURRENT(elapsed);
+    INSTR_TIME_SUBTRACT(elapsed, start);
+  }
+
+  if (should_restart) proc_exit(EXIT_FAILURE);
 }
 
 static ExtensionLock lock_extension(Oid ext_table_oids[static total_extension_tables]) {
@@ -282,12 +336,19 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
   my_slot        = &net_shared->slots[0];
   my_slot->latch = &MyProc->procLatch;
   on_proc_exit(net_on_exit, 0);
+  before_shmem_exit(net_before_shmem_exit, 0);
 
   pqsignal(SIGTERM, handle_sigterm);
   pqsignal(SIGHUP, handle_sighup);
   BackgroundWorkerUnblockSignals();
 
+  wait_before_connecting();
+
+  connecting = true;
   BackgroundWorkerInitializeConnection(guc_database_name, guc_username, 0);
+  connecting = false;
+  pg_atomic_write_u32(&my_slot->connect_failures, 0);
+
   pgstat_report_appname("pg_net " EXTVERSION); // set appname for pg_stat_activity
 
   elog(INFO,
@@ -516,8 +577,6 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
 
   } while (!worker_should_restart);
 
-  publish_state(WS_EXITED);
-
   // causing a failure on exit will make the postmaster process restart the bg worker
   proc_exit(EXIT_FAILURE);
 }
@@ -589,6 +648,7 @@ static void net_shmem_startup(void) {
       WorkerSlot *slot = &net_shared->slots[i];
       pg_atomic_init_u32(&slot->got_restart, 0);
       pg_atomic_init_u32(&slot->status, WS_NOT_YET);
+      pg_atomic_init_u32(&slot->connect_failures, 0);
       pg_atomic_init_u32(&slot->should_wake, 1);
       slot->latch = NULL;
     }

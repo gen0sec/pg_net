@@ -17,6 +17,7 @@ typedef enum {
   WS_NOT_YET = 1,
   WS_RUNNING,
   WS_EXITED,
+  WS_UNAVAILABLE, // the last connect failed
 } WorkerStatus;
 
 // The state of one background worker stored in shared memory.
@@ -26,6 +27,7 @@ typedef struct {
   pg_atomic_uint32 got_restart;
   pg_atomic_uint32 should_wake;
   pg_atomic_uint32 status;
+  pg_atomic_uint32 connect_failures; // consecutive failed connects
   Latch *volatile latch;
 } WorkerSlot;
 
