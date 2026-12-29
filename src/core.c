@@ -297,12 +297,13 @@ RequestQueueRow get_request_queue_row(HeapTuple spi_tupval, TupleDesc spi_tupdes
                            bodyBin, attempts, max_retries, headersJson};
 }
 
-// true when the queue holds requests scheduled for a later attempt. Requests that are already due
-// are not considered, otherwise a direct insertion on the queue would be picked up without a wake.
+// true when the queue holds requests scheduled for a later time or waiting for another attempt,
+// which may already be due. Due requests that were never attempted are not considered, otherwise a
+// direct insertion on the queue would be picked up without a wake.
 bool queue_has_scheduled_requests(void) {
   if (sel_queue_plan == NULL) {
     sel_queue_plan = prepare_and_save_plan("\
-        SELECT true FROM net.http_request_queue WHERE next_attempt_at > clock_timestamp() LIMIT 1",
+        SELECT true FROM net.http_request_queue WHERE next_attempt_at > clock_timestamp() OR attempts > 0 LIMIT 1",
                                            0, NULL);
   }
 

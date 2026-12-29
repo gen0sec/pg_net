@@ -381,6 +381,66 @@ def test_honors_the_retry_after_header(sess, autocommit_sess):
         autocommit_sess.execute(text("select pg_reload_conf()"))
 
 
+def insert_queue_row(sess, key, attempts):
+    """Queues a request that always fails, with `attempts` written by hand, and wakes"""
+    # a constraint may reject values the worker must still survive
+    sess.execute(
+        text("""
+        alter table net.http_request_queue
+        drop constraint if exists http_request_queue_attempts_check
+        """)
+    )
+    return http_request(
+        sess,
+        text(
+            f"""
+        with queued as (
+            insert into net.http_request_queue(method, url, timeout_milliseconds, attempts)
+            values ('GET', 'http://127.0.0.1:{flaky_port}/always?key={key}&fail=-1', 5000, {attempts})
+            returning id
+        )
+        select id from queued, lateral (select net.wake()) as woken
+    """
+        ),
+    )
+
+
+def worker_pid(sess):
+    sess.rollback()
+    return sess.execute(
+        text("select pid from pg_stat_activity where backend_type ilike '%pg_net%'")
+    ).scalar()
+
+
+def wait_for_response(sess, request_id):
+    """Waits for the response row without waking the worker"""
+
+    def fetch():
+        sess.rollback()
+        return retry_row(sess, request_id)
+
+    return wait_until(fetch, lambda row: row is not None, description="a response")
+
+
+def test_a_due_retry_left_on_the_queue_keeps_the_worker_awake(sess, autocommit_sess):
+    """a retry can fall due after the pass took its batch, it must not wait for a wake"""
+    # no request is taken, so the row is still there and due when the queue is checked
+    autocommit_sess.execute(text("alter system set pg_net.batch_size = 0"))
+    autocommit_sess.execute(text("select pg_reload_conf()"))
+
+    try:
+        time.sleep(0.5)
+        request_id = insert_queue_row(sess, "left-due", 1)
+        time.sleep(1.5)
+        assert queue_length(sess, request_id) == 1
+        sess.rollback()
+    finally:
+        autocommit_sess.execute(text("alter system reset pg_net.batch_size"))
+        autocommit_sess.execute(text("select pg_reload_conf()"))
+
+    assert wait_for_response(sess, request_id)["attempts"] == 2
+
+
 def test_max_retries_cannot_be_negative(sess):
     """the queue rejects a negative max_retries"""
     with pytest.raises(Exception) as execinfo:
