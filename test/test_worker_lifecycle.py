@@ -1,9 +1,12 @@
+import contextlib
 import os
 import signal
+import threading
 import time
 import uuid
 from pathlib import Path
 
+import psycopg
 import pytest
 from cluster import server_log_text
 from common import wait_until
@@ -111,6 +114,175 @@ def batch_size_of_one(sess, autocommit_sess):
 
     autocommit_sess.execute(text("alter system reset pg_net.batch_size"))
     autocommit_sess.execute(text("select pg_reload_conf()"))
+
+
+def connected_pid(conn):
+    row = conn.execute(
+        "select pid from pg_stat_activity "
+        "where backend_type ilike '%pg_net%' and datname = 'postgres'"
+    ).fetchone()
+    return row and row[0]
+
+
+def restart_and_wait(conn):
+    """Returns the worker pid from before the restart and the one after the wait"""
+    before = connected_pid(conn)
+    conn.execute("select net.worker_restart()")
+    conn.execute("select net.wait_until_running()")
+    # the statistics snapshot would still show the previous worker
+    conn.execute("select pg_stat_clear_snapshot()")
+    return before, connected_pid(conn)
+
+
+@contextlib.contextmanager
+def restarting_over_and_over():
+    """Another session calls net.worker_restart() more often than a worker can come back"""
+    stop = threading.Event()
+
+    def restart_until_stopped():
+        with psycopg.connect("dbname=postgres", autocommit=True) as conn:
+            while not stop.is_set():
+                conn.execute("select net.worker_restart()")
+                stop.wait(0.2)
+
+    thread = threading.Thread(target=restart_until_stopped)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
+def test_wait_until_running_waits_for_the_restart(sess):
+    with psycopg.connect("dbname=postgres", autocommit=True) as conn:
+        # a postmaster that misses the exit on PostgreSQL <= 15 restarts it after 60s
+        conn.execute("set statement_timeout = '90s'")
+        conn.execute("select net.wait_until_running()")
+        for _ in range(20):
+            before, after = restart_and_wait(conn)
+            assert after not in (None, before)
+
+
+def test_wait_until_running_waits_in_the_restarting_transaction(sess):
+    with psycopg.connect("dbname=postgres") as conn:
+        conn.execute("set statement_timeout = '90s'")
+        conn.execute("select net.wait_until_running()")
+        for _ in range(20):
+            before, after = restart_and_wait(conn)
+            assert after not in (None, before)
+
+
+def test_wait_until_running_returns_while_restarts_keep_coming(sess):
+    with psycopg.connect("dbname=postgres", autocommit=True) as conn:
+        conn.execute("set statement_timeout = '30s'")
+        conn.execute("select net.wait_until_running()")
+        with restarting_over_and_over():
+            for _ in range(5):
+                conn.execute("select net.worker_restart()")
+                conn.execute("select net.wait_until_running()")
+
+
+@pytest.mark.parametrize("database_names", [None, ""], ids=["missing", "empty"])
+def test_wait_until_running_returns_while_restarts_keep_coming_without_a_database(
+    autocommit_sess, missing_database, database_names
+):
+    if database_names is not None:
+        autocommit_sess.execute(
+            text(f"alter system set pg_net.database_name to '{database_names}'")
+        )
+    restart(autocommit_sess)
+
+    autocommit_sess.execute(text("set statement_timeout = '30s'"))
+    with restarting_over_and_over():
+        for _ in range(3):
+            restart(autocommit_sess)
+            autocommit_sess.execute(text("select net.wait_until_running()"))
+
+
+def test_wait_until_running_returns_while_restarts_keep_coming_after_the_list_shrinks(
+    autocommit_sess, missing_database
+):
+    """The worker of a removed database retires only once no restart is pending"""
+    autocommit_sess.execute(
+        text(f"alter system set pg_net.database_name to 'postgres,{missing_database}'")
+    )
+    restart(autocommit_sess)
+    wait_until(
+        lambda: failed_connects(missing_database),
+        lambda count: count > 0,
+        description="a worker for the second database",
+    )
+
+    autocommit_sess.execute(text("set statement_timeout = '30s'"))
+    with restarting_over_and_over():
+        autocommit_sess.execute(
+            text("alter system set pg_net.database_name to 'postgres'")
+        )
+        for _ in range(3):
+            restart(autocommit_sess)
+            autocommit_sess.execute(text("select net.wait_until_running()"))
+
+
+def test_wait_until_running_waits_for_the_retry_of_a_restart(
+    autocommit_sess, missing_database
+):
+    restart(autocommit_sess)
+    wait_until(
+        lambda: failed_connects(missing_database),
+        lambda count: count > 0,
+        description="a failed connect",
+    )
+    autocommit_sess.execute(text(f"create database {missing_database}"))
+
+    restart(autocommit_sess)
+    autocommit_sess.execute(text("set statement_timeout = '90s'"))
+    autocommit_sess.execute(text("select net.wait_until_running()"))
+
+    assert worker_count(autocommit_sess, missing_database) == 1
+
+
+def test_wait_until_running_can_be_cancelled(sess, autocommit_sess):
+    """The worker finishes its batch before it restarts, so the wait lasts that long"""
+    with psycopg.connect("dbname=postgres", autocommit=True) as conn:
+        conn.execute("select net.wait_until_running()")
+        conn.execute(
+            "select net.http_get('http://localhost:8080/pathological?status=200&delay=12', "
+            "timeout_milliseconds := 30000)"
+        )
+        wait_until(
+            lambda: conn.execute(
+                "select count(*) from pg_locks where pid = %s "
+                "and relation = 'net.http_request_queue'::regclass",
+                (connected_pid(conn),),
+            ).fetchone()[0],
+            lambda count: count > 0,
+            description="the request to start",
+        )
+        before = connected_pid(conn)
+        conn.execute("select net.worker_restart()")
+
+        conn.execute("set statement_timeout = '1s'")
+        with pytest.raises(psycopg.errors.QueryCanceled, match="statement timeout"):
+            conn.execute("select net.wait_until_running()")
+        conn.execute("reset statement_timeout")
+
+        def cancel():
+            autocommit_sess.execute(
+                text("select pg_cancel_backend(:pid)"), {"pid": conn.info.backend_pid}
+            )
+
+        canceller = threading.Timer(1, cancel)
+        canceller.start()
+        try:
+            with pytest.raises(psycopg.errors.QueryCanceled, match="user request"):
+                conn.execute("select net.wait_until_running()")
+        finally:
+            canceller.join()
+
+        conn.execute("select net.wait_until_running()")
+        conn.execute("select pg_stat_clear_snapshot()")
+        assert connected_pid(conn) not in (None, before)
 
 
 def test_wait_until_running_returns_for_a_missing_database(

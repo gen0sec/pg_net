@@ -31,6 +31,9 @@ typedef struct {
   pg_atomic_uint32 dboid;            // of the database the owner serves, InvalidOid if none
   pg_atomic_uint32 pid;              // of the process that owns the slot, 0 if none does
   pg_atomic_uint32 registered;       // the postmaster knows a worker for this slot
+  pg_atomic_uint32 restarts;         // number of restarts requested by net.worker_restart()
+  pg_atomic_uint32 restarts_taken;   // the last one a process of this slot has left for
+  pg_atomic_uint32 restarts_served;  // the last one whose next process has settled
   Latch *volatile latch;
   char dbname[NAMEDATALEN]; // the database the owner is allowed to connect to
 } WorkerSlot;
