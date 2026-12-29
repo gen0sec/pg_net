@@ -304,16 +304,18 @@ static void net_before_shmem_exit(__attribute__((unused)) int   code,
     // loses against a concurrent reset by net.worker_restart()
     pg_atomic_compare_exchange_u32(&my_slot->connect_failures, &failures, failures + 1);
 
-  bool restarting = false;
+  bool retries_at_once = false;
   if (connecting) {
     // before the flag is taken: this process did not apply it, so it must not count as served
     publish_state(WS_UNAVAILABLE);
     // the next process is the restart, a flag left set would make it skip its wait
-    restarting = take_restart();
+    bool restarting = take_restart();
+    // it may be a SIGTERM, which keeps the count, so the next process can still back off
+    retries_at_once = restarting && pg_atomic_read_u32(&my_slot->connect_failures) < 2;
   }
 
   // also when terminated while it waits to connect again
-  publish_state(!restarting && (connecting || failures > 0) ? WS_UNAVAILABLE : WS_EXITED);
+  publish_state(!retries_at_once && (connecting || failures > 0) ? WS_UNAVAILABLE : WS_EXITED);
 }
 
 static void net_on_exit(__attribute__((unused)) int code, __attribute__((unused)) Datum arg) {

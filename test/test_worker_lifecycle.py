@@ -305,6 +305,49 @@ def test_wait_until_running_waits_for_a_restart_requested_while_connecting(
         assert connected_pid(conn, renamed_database) is not None
 
 
+def test_wait_until_running_returns_when_a_terminated_connect_fails(
+    autocommit_sess, missing_database, renamed_database
+):
+    """Termination does not reset the backoff, the next worker waits before it connects"""
+    autocommit_sess.execute(
+        text(f"create database {missing_database} allow_connections false")
+    )
+    restart(autocommit_sess)
+    wait_until(
+        lambda: server_log_text().count(
+            f'database "{missing_database}" is not currently accepting connections'
+        ),
+        lambda count: count >= 5,
+        timeout=90,
+        description="a long backoff",
+    )
+
+    with psycopg.connect("dbname=postgres") as renaming:
+        renaming.execute(
+            f"alter database {missing_database} rename to {renamed_database}"
+        )
+        pid = wait_until(
+            lambda: autocommit_sess.execute(
+                text(
+                    "select pid from pg_locks where not granted "
+                    "and classid = 'pg_database'::regclass"
+                )
+            ).scalar(),
+            lambda pid: pid is not None,
+            timeout=90,
+            description="a worker that waits to connect",
+        )
+        autocommit_sess.execute(text(f"select pg_terminate_backend({pid})"))
+
+    wait_until(
+        lambda: Path(f"/proc/{pid}").exists(),
+        lambda exists: not exists,
+        description="the exit of the terminated worker",
+    )
+    autocommit_sess.execute(text("set statement_timeout = '15s'"))
+    autocommit_sess.execute(text("select net.wait_until_running()"))
+
+
 def test_wait_until_running_waits_for_the_retry_of_a_restart(
     autocommit_sess, missing_database
 ):
