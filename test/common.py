@@ -342,26 +342,10 @@ def restart_worker(sess):
     """
     Restarts the worker and waits for it to come back up
 
-    You'd think that the following implementation should
-    restart the worker and wait for it to come back up:
-
-    sess.execute(text("select net.worker_restart()"))
-    sess.execute(text("select net.wait_until_running()"))
-
-    But it has a race condition in which this function might
-    return before the worker has restarted. This happens because
-    net.worker_restart() returns immediately after setting a flag
-    to indicate to the core worker loop to restart. Then the
-    net.wait_until_running() function waits for the worker state to
-    become WS_RUNNING. But it can read the state from either the worker
-    before the restart or after. In the first case it returns before
-    the worker has restarted properly, and in the second case it
-    behaves correctly.
-
-    Instead we compare the pids of the workers before and after the
-    restart which guarantees that the worker has restarted. After the
-    restart we still run net.wait_until_running() for it to be
-    intialized properly.
+    net.wait_until_running() waits for a restart requested before it, but it
+    also returns while the worker cannot connect. Comparing the pids before and
+    after shows that a new worker has replaced the old one.
+    net.wait_until_running() then waits for it to be initialized.
     """
 
     def fetch_worker_pid():
