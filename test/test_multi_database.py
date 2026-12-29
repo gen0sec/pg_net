@@ -1,6 +1,10 @@
 """pg_net.database_name lists several databases, each one gets its own worker"""
 
+import os
+import signal
 import subprocess
+import time
+import uuid
 from pathlib import Path
 
 import psycopg
@@ -14,6 +18,8 @@ EMPTY_NAME = "A database name is empty."
 TOO_MANY = "At most 32 databases can be listed."
 
 LONG_NAME = "x" * 64
+
+OK_URL = "http://localhost:8080/pathological?status=200"
 
 
 def names(count):
@@ -47,6 +53,122 @@ def write_list_unchecked(database_names):
     """ALTER SYSTEM rejects an invalid value, a hand-edited file does not"""
     with open(data_directory() / "postgresql.auto.conf", "a") as conf:
         conf.write(f"pg_net.database_name = '{database_names}'\n")
+
+
+def worker_pids():
+    """The worker processes, also the ones that are not connected and so not in pg_stat_activity"""
+    postmaster = (data_directory() / "postmaster.pid").read_text().split()[0]
+    children = Path(f"/proc/{postmaster}/task/{postmaster}/children").read_text()
+    pids = set()
+    for pid in children.split():
+        try:
+            title = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if b"pg_net" in title:
+            pids.add(int(pid))
+    return pids
+
+
+def workers():
+    """The (database, pid) of every connected worker"""
+    return query("""
+        select datname, pid from pg_stat_activity
+        where backend_type ilike '%pg_net%' and datname is not null
+        order by datname
+    """)
+
+
+def failed_worker_exits():
+    return sum(
+        "pg_net" in line and "exited with exit code 1" in line
+        for line in server_log_text().splitlines()
+    )
+
+
+def worker_databases():
+    return [database for database, _ in workers()]
+
+
+def wait_for_workers(*databases, processes=None, gone=frozenset()):
+    """
+    Waits for one worker in each of `databases`, `processes` worker processes in
+    total and none of the pids in `gone`
+    """
+    expected = sorted(databases)
+    processes = len(databases) if processes is None else processes
+
+    wait_until(
+        lambda: (worker_databases(), worker_pids()),
+        lambda state: (
+            sorted(state[0]) == expected
+            and len(state[1]) == processes
+            and not state[1] & gone
+        ),
+        timeout=90,
+        description=f"{processes} workers, connected to {expected}",
+    )
+
+
+def restart_workers(*databases, processes=None):
+    old = frozenset(worker_pids())
+    query("select net.worker_restart()")
+    wait_for_workers(*databases, processes=processes, gone=old)
+
+
+def serve(*databases, processes=None):
+    set_list(", ".join(databases))
+    restart_workers(*databases, processes=processes)
+
+
+def request(database, url=OK_URL):
+    return value("select net.http_get(%s)", (url,), dbname=database)
+
+
+def wait_for_response(database, request_id, timeout=30):
+    wait_until(
+        lambda: query(
+            "select status_code from net._http_response where id = %s",
+            (request_id,),
+            dbname=database,
+        ),
+        lambda rows: rows == [(200,)],
+        timeout=timeout,
+        description=f"a response to request {request_id} in {database}",
+    )
+
+
+def queue_length(database):
+    return value("select count(*) from net.http_request_queue", dbname=database)
+
+
+def unique(label):
+    return f"{label}_{uuid.uuid4().hex[:8]}"
+
+
+@pytest.fixture
+def new_database():
+    """
+    Creates databases with the extension. Afterwards the default list is served
+    again by one worker and the databases are gone.
+    """
+    query("create extension if not exists pg_net")
+    created = []
+
+    def create(label="multi"):
+        name = unique(label)
+        query(f'create database "{name}"')
+        created.append(name)
+        query("create extension pg_net", dbname=name)
+        return name
+
+    yield create
+
+    query("alter system reset pg_net.database_name")
+    restart_workers("postgres")
+    for name in created:
+        query(f'drop database if exists "{name}" with (force)')
+    query("drop extension pg_net cascade")
 
 
 @pytest.fixture
@@ -122,3 +244,239 @@ def test_invalid_list_at_startup_falls_back_to_postgres(restored_list, tmp_path)
     assert f'WARNING:  {BAD_VALUE}: "one two"' in output
     assert f"DETAIL:  {SYNTAX}" in output
     assert value("show pg_net.database_name") == "postgres"
+
+
+def test_single_name_runs_exactly_one_worker_process(new_database):
+    restart_workers("postgres")
+
+    time.sleep(2)
+    assert len(worker_pids()) == 1
+
+
+def test_each_listed_database_gets_its_own_worker(new_database):
+    first, second = new_database(), new_database()
+
+    serve("postgres", first, second)
+
+
+def test_list_grows_without_postmaster_restart(new_database):
+    other = new_database()
+    started = value("select pg_postmaster_start_time()")
+    queued = request(other)
+
+    serve("postgres", other)
+
+    wait_for_response(other, queued)
+    assert value("select pg_postmaster_start_time()") == started
+
+
+def test_quoted_and_spaced_names_parse(new_database):
+    spaced, comma = new_database("My Db"), new_database("a,b")
+
+    set_list(f' "{spaced}" , "{comma}",postgres ')
+
+    restart_workers(spaced, comma, "postgres")
+
+
+def test_killed_worker_does_not_affect_the_other(new_database):
+    other = new_database()
+    serve("postgres", other)
+
+    for victim, survivor in [(other, "postgres"), ("postgres", other)]:
+        pids = dict(workers())
+
+        query("select pg_terminate_backend(%s)", (pids[victim],))
+
+        wait_for_workers("postgres", other, gone={pids[victim]})
+        assert dict(workers())[survivor] == pids[survivor]
+
+
+def test_list_shrinks_and_regrows(new_database):
+    other = new_database()
+    serve("postgres", other)
+
+    serve("postgres")
+    # the worker of the removed database restarts once more before it leaves
+    time.sleep(2)
+    failures = failed_worker_exits()
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        assert len(worker_pids()) == 1
+        time.sleep(0.1)
+    # a worker that keeps restarting lives too short to be seen as a process
+    assert failed_worker_exits() == failures
+
+    serve("postgres", other)
+
+
+def test_reordered_list_keeps_one_worker_per_database(new_database):
+    other = new_database()
+    serve("postgres", other)
+
+    # the worker of the first database is still busy when the new ones start
+    request("postgres", "http://localhost:8080/pathological?status=200&delay=4")
+    wait_until(
+        lambda: queue_length("postgres"),
+        lambda length: length == 0,
+        description="the slow request to start",
+    )
+
+    set_list(f"{other}, postgres")
+    old = worker_pids()
+    query("select net.worker_restart()")
+
+    deadline = time.monotonic() + 90
+    while True:
+        databases = worker_databases()
+        assert len(databases) == len(set(databases))
+        if sorted(databases) == sorted([other, "postgres"]) and not (
+            worker_pids() & old
+        ):
+            break
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
+def test_terminated_worker_converges_to_a_changed_list(new_database):
+    other = new_database()
+    serve("postgres", other)
+    pids = dict(workers())
+
+    set_list(f"{other}, postgres")
+    query("select pg_reload_conf()")
+    query("select pg_terminate_backend(%s)", (pids[other],))
+
+    wait_for_workers("postgres", other, gone=set(pids.values()))
+
+
+def test_requests_in_both_databases_are_processed_while_the_workers_keep_restarting(
+    new_database,
+):
+    other = new_database()
+    serve("postgres", other)
+    query("select net.worker_restart()")
+    queued = {database: request(database) for database in ["postgres", other]}
+
+    def restart_and_count():
+        query("select net.worker_restart()")
+        return [
+            value(
+                "select count(*) from net._http_response where id = %s",
+                (request_id,),
+                dbname=database,
+            )
+            for database, request_id in queued.items()
+        ]
+
+    wait_until(
+        restart_and_count,
+        lambda counts: counts == [1, 1],
+        timeout=20,
+        sleep_interval=0.3,
+        description="a response in each database in spite of the restarts",
+    )
+
+
+def test_missing_first_database_does_not_stop_the_others(new_database):
+    missing = unique("missing")
+
+    set_list(f"{missing}, postgres")
+
+    restart_workers("postgres", processes=2)
+
+
+def test_database_created_later_is_served_after_restart(new_database):
+    later = unique("later")
+    set_list(f"postgres, {later}")
+    restart_workers("postgres", processes=2)
+    wait_until(
+        lambda: server_log_text(),
+        lambda log: f'database "{later}" does not exist' in log,
+        description="a failed connect",
+    )
+
+    query(f"create database {later}")
+    try:
+        query("create extension pg_net", dbname=later)
+        restart_workers("postgres", later)
+    finally:
+        query("alter system reset pg_net.database_name")
+        restart_workers("postgres")
+        query(f"drop database {later} with (force)")
+
+
+def test_dropped_database_with_force_leaves_the_other_running(new_database):
+    other = new_database()
+    serve("postgres", other)
+    pid = dict(workers())["postgres"]
+
+    query(f'drop database "{other}" with (force)')
+
+    # the dropped database's worker stays, it tries to connect again
+    wait_for_workers("postgres", processes=2)
+    wait_for_response("postgres", request("postgres"))
+    assert dict(workers())["postgres"] == pid
+
+
+def test_crash_restart_leaves_one_worker_per_database(new_database):
+    other = new_database()
+    serve("postgres", other)
+    old = frozenset(worker_pids())
+
+    os.kill(dict(workers())[other], signal.SIGKILL)
+
+    def wait_for_recovery():
+        try:
+            return worker_databases(), worker_pids()
+        except psycopg.OperationalError:
+            return [], set()
+
+    wait_until(
+        wait_for_recovery,
+        lambda state: (
+            sorted(state[0]) == sorted([other, "postgres"]) and not state[1] & old
+        ),
+        timeout=90,
+        description="the workers after the crash restart",
+    )
+
+    # duplicate registrations are gone once they have started
+    time.sleep(3)
+    wait_for_workers("postgres", other, gone=old)
+
+
+def test_registration_failure_warns_and_the_others_work(new_database):
+    other = new_database()
+    # more names than the default max_worker_processes has room for
+    missing = [unique("missing") for _ in range(10)]
+    refused = f'could not start a pg_net worker for database "{missing[-1]}"'
+    queued = request(other)
+
+    set_list(", ".join(["postgres", other, *missing]))
+    query("select net.worker_restart()")
+
+    wait_for_response(other, queued)
+    wait_until(
+        lambda: server_log_text(),
+        lambda log: refused in log,
+        description="a warning about the last database",
+    )
+    assert "max_worker_processes" in server_log_text().split(refused)[1][:300]
+    query("set statement_timeout = '30s'; select net.wait_until_running()")
+    assert sorted(worker_databases()) == sorted([other, "postgres"])
+
+
+def test_empty_list_serves_nothing(new_database):
+    set_list("")
+    restart_workers(processes=1)
+
+    query("set statement_timeout = '30s'; select net.wait_until_running()")
+    queued = request("postgres")
+    time.sleep(2)
+
+    assert queue_length("postgres") == 1
+    assert worker_databases() == []
+    assert "pg_net.database_name is empty" in server_log_text()
+
+    serve("postgres")
+    wait_for_response("postgres", queued)

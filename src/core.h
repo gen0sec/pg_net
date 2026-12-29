@@ -4,7 +4,7 @@
 #define DEFAULT_MAX_TIMEOUT_MS 600000
 // seconds, same as libcurl's default for CURLOPT_MAXAGE_CONN
 #define DEFAULT_MAX_IDLE_CONN_AGE 118
-// worker state slots in shared memory, only the first one is in use
+// worker state slots in shared memory, one per listed database
 #define NET_MAX_DATABASES 32
 
 // pg_net.max_timeout_ms
@@ -17,7 +17,7 @@ typedef enum {
   WS_NOT_YET = 1,
   WS_RUNNING,
   WS_EXITED,
-  WS_UNAVAILABLE, // the last connect failed
+  WS_UNAVAILABLE, // no database connection until something changes
 } WorkerStatus;
 
 // The state of one background worker stored in shared memory.
@@ -28,10 +28,14 @@ typedef struct {
   pg_atomic_uint32 should_wake;
   pg_atomic_uint32 status;
   pg_atomic_uint32 connect_failures; // consecutive failed connects
+  pg_atomic_uint32 pid;              // of the process that owns the slot, 0 if none does
+  pg_atomic_uint32 registered;       // the postmaster knows a worker for this slot
   Latch *volatile latch;
+  char dbname[NAMEDATALEN]; // the database the owner is allowed to connect to
 } WorkerSlot;
 
 typedef struct {
+  slock_t           mutex; // for claiming slots and database names
   ConditionVariable cv; // required to publish the state of the workers to other backends
   WorkerSlot        slots[NET_MAX_DATABASES];
 } NetShared;
