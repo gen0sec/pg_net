@@ -15,6 +15,7 @@ Requires libcurl >= 7.83. Compatible with PostgreSQL > = 14.
 - [Technical Explanation](#technical-explanation)
 - [Installation](#installation)
 - [Configuration](#extension-configuration)
+    - [Several databases](#using-pg_net-on-several-databases)
 - [Requests API](#requests-api)
     - Monitoring requests
     - GET requests
@@ -124,13 +125,13 @@ To make the extension available to the database add on `postgresql.conf`:
 shared_preload_libraries = 'pg_net'
 ```
 
-By default, pg_net is available on the `postgres` database. To use pg_net on a different database, you can add the following on `postgresql.conf`:
+By default, pg_net is available on the `postgres` database. To use pg_net on other databases, list them on `postgresql.conf`:
 
 ```
-pg_net.database_name = '<dbname>';
+pg_net.database_name = '<dbname>, <other_dbname>';
 ```
 
-Using pg_net on multiple databases in a cluster is not yet supported.
+See [Using pg_net on several databases](#using-pg_net-on-several-databases).
 
 To activate the extension in PostgreSQL, run the create extension command. The extension creates its own schema named `net` to avoid naming conflicts.
 
@@ -155,6 +156,10 @@ Updating from a version before 0.21.0 drops and recreates `net.http_get`, `net.h
 
 Updating to 0.22.0 also resets the `ALTER FUNCTION` settings of `net.http_collect_response` and `net._http_collect_response`; grants on these two are kept.
 
+From 0.22.0, `pg_net.database_name` is a list. A database name that contains a space or a comma, or that starts with a double quote, must be double-quoted. Without the quotes, a comma separates two names. A space inside an unquoted name, or an unmatched quote, makes the value invalid: at server start `postgres` is used instead, and the server log shows a warning.
+
+An older pg_net library reads a list as one database name and cannot connect. Set a single name before you downgrade.
+
 ---
 
 # Extension Configuration
@@ -163,7 +168,7 @@ The extension creates the following configurable variables:
 
 1. **pg_net.batch_size** _(default: 200)_: An integer that limits the max number of rows that the extension will process from _`net.http_request_queue`_ during each read
 2. **pg_net.ttl** _(default: 6 hours)_: An interval that defines the max time a row in the _`net.http_response`_ will live before being deleted. Any interval that PostgreSQL accepts can be used (e.g. `'1 minute 10 seconds'`); invalid or negative values are rejected when the setting is changed. Note that the deletion won't happen exactly after the TTL has passed. The worker will perform this deletion while its processing requests.
-3. **pg_net.database_name** _(default: 'postgres')_: A string that defines which database the extension is applied to
+3. **pg_net.database_name** _(default: 'postgres')_: A comma-separated list of the databases that pg_net serves. See [Using pg_net on several databases](#using-pg_net-on-several-databases).
 4. **pg_net.username** _(default: NULL)_: A string that defines which user will the background worker be connected with. If not set (`NULL`), it will assume the bootstrap user.
 5. **pg_net.max_timeout_ms** _(default: 600000)_: An integer that bounds the `timeout_milliseconds` of a request. A request with a timeout outside `1..pg_net.max_timeout_ms` is not sent and gets an `ERROR` response saying so, so every request has a finite lifetime and a single request can't block the others. Only superusers can change it.
 6. **pg_net.max_idle_conn_age** _(default: 118 seconds)_: Time after which pg_net will close an idle connection. It is useful to set this to a value below the origin server or any intermediary proxies or load balancers' idle connection timeout value to avoid a race condition in which pg_net tries to use this connection at the same time as the server closes it. Lowering it should drastically reduce the chances of this race. Requires a configuration reload to take effect.
@@ -203,7 +208,7 @@ select net.worker_restart();
 
 If the worker cannot connect, for example because the database in `pg_net.database_name` or the role in `pg_net.username` does not exist, it retries with growing delays of up to 60 seconds, and the server log shows the reason.
 `net.worker_restart()` makes it retry after about a second.
-`net.wait_until_running()` also returns while the worker cannot connect, so a return does not mean that requests are being processed.
+`net.wait_until_running()` also returns while a worker cannot connect, so a return does not mean that requests are being processed.
 
 Note that doing `ALTER SYSTEM` requires SUPERUSER but on PostgreSQL >= 15, you can do:
 
@@ -213,6 +218,24 @@ grant alter system on parameter pg_net.batch_size to <role>;
 ```
 
 To allow regular users to update `pg_net` settings.
+
+## Using pg_net on several databases
+
+List the databases in `pg_net.database_name`:
+
+```sql
+alter system set pg_net.database_name to 'postgres, app, "My Db"';
+select net.worker_restart();
+```
+
+- Names are separated by commas and are case sensitive. Double-quote a name that contains a space or a comma, or that starts with a double quote. Write a double quote inside a quoted name twice.
+- Up to 32 databases can be listed, each one once. An empty list means no database is served.
+- Run `create extension pg_net;` in every listed database.
+- Each database has its own worker, which uses one slot of `max_worker_processes`. If there is no free slot, the server log shows a warning. Raise `max_worker_processes` and restart the server.
+- All workers connect as `pg_net.username`. The other `pg_net` settings also apply to every database.
+- In a database that is not listed, requests stay on `net.http_request_queue` and are not sent. `net.check_worker_is_up()` raises an error there.
+- To drop a listed database, use `drop database <dbname> with (force);`, or first remove it from the list and run `net.worker_restart()`.
+- Do not list template databases. A worker stays connected to its database, so the database cannot be renamed or used as a template.
 
 # Requests API
 
