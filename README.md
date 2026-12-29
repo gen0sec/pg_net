@@ -1,9 +1,9 @@
 # PG_NET
 *A PostgreSQL extension that enables asynchronous (non-blocking) HTTP/HTTPS requests with SQL*.
 
-Requires libcurl >= 7.83. Compatible with PostgreSQL > = 12.
+Requires libcurl >= 7.83. Compatible with PostgreSQL > = 14.
 
-![PostgreSQL version](https://img.shields.io/badge/postgresql-12+-blue.svg)
+![PostgreSQL version](https://img.shields.io/badge/postgresql-14+-blue.svg)
 [![License](https://img.shields.io/pypi/l/markdown-subtemplate.svg)](https://github.com/supabase/pg_net/blob/master/LICENSE)
 [![Coverage Status](https://coveralls.io/repos/github/supabase/pg_net/badge.svg)](https://coveralls.io/github/supabase/pg_net)
 [![Tests](https://github.com/supabase/pg_net/actions/workflows/main.yml/badge.svg)](https://github.com/supabase/pg_net/actions)
@@ -99,9 +99,11 @@ When any of the three request functions (`http_get`, `http_post`, `http_delete`)
 
 Once a response is received, it gets stored in the `_http_response` table. By monitoring this table, you can keep track of response statuses and messages.
 
+A request whose headers contain a carriage return or line feed is not sent. It gets an `ERROR` response naming the header, since libcurl terminates headers with CRLF and an embedded one would let the header smuggle extra headers or a body into the request.
+
 > [!IMPORTANT]
-> Inserting directly into the `net.http_request_queue` won't cause the worker to process requests, you must use the request functions.
-> We do it this way to avoid polling the `net.http_request_queue` table, which would pollute `pg_stat_statements` and cause unnecesssary activity from the worker.
+> Inserting directly into `net.http_request_queue` won't wake the worker, you must use the request functions. Rows inserted directly are only processed the next time the worker wakes up.
+> We do it this way to avoid polling the `net.http_request_queue` table, which would pollute `pg_stat_statements` and cause unnecessary activity from the worker.
 
 The extension employs C's [libcurl](https://curl.se/libcurl/c/) library within a PostgreSQL [background worker](https://www.postgresql.org/docs/current/bgworker.html) to manage HTTP requests.
 This background worker sleeps until it receives a signal from the request functions, which awakes it and prompts it to read the `net.http_request_queue` table and execute the requests on it.
@@ -151,11 +153,13 @@ Until that runs, the worker logs a warning and leaves the requests on the queue,
 The extension creates the following configurable variables:
 
 1. **pg_net.batch_size** _(default: 200)_: An integer that limits the max number of rows that the extension will process from _`net.http_request_queue`_ during each read
-2. **pg_net.ttl** _(default: 6 hours)_: An interval that defines the max time a row in the _`net.http_response`_ will live before being deleted. Note that this won't happen exactly after the TTL has passed. The worker will perform this deletion while its processing requests.
+2. **pg_net.ttl** _(default: 6 hours)_: An interval that defines the max time a row in the _`net.http_response`_ will live before being deleted. Any interval that PostgreSQL accepts can be used (e.g. `'1 minute 10 seconds'`); invalid or negative values are rejected when the setting is changed. Note that the deletion won't happen exactly after the TTL has passed. The worker will perform this deletion while its processing requests.
 3. **pg_net.database_name** _(default: 'postgres')_: A string that defines which database the extension is applied to
 4. **pg_net.username** _(default: NULL)_: A string that defines which user will the background worker be connected with. If not set (`NULL`), it will assume the bootstrap user.
-5. **pg_net.retry_base_delay_milliseconds** _(default: 1000)_: An integer with the delay before the first retry of a failed request. The delay doubles on every attempt.
-6. **pg_net.retry_max_delay_milliseconds** _(default: 60000)_: An integer that caps the delay between retries. It also caps the delay asked for by a `Retry-After` response header.
+5. **pg_net.max_timeout_ms** _(default: 600000)_: An integer that bounds the `timeout_milliseconds` of a request. A request with a timeout outside `1..pg_net.max_timeout_ms` is not sent and gets an `ERROR` response saying so, so every request has a finite lifetime and a single request can't block the others. Only superusers can change it.
+6. **pg_net.max_idle_conn_age** _(default: 118 seconds)_: Time after which pg_net will close an idle connection. It is useful to set this to a value below the origin server or any intermediary proxies or load balancers' idle connection timeout value to avoid a race condition in which pg_net tries to use this connection at the same time as the server closes it. Lowering it should drastically reduce the chances of this race. Requires a configuration reload to take effect.
+7. **pg_net.retry_base_delay_milliseconds** _(default: 1000)_: An integer with the delay before the first retry of a failed request. The delay doubles on every attempt.
+8. **pg_net.retry_max_delay_milliseconds** _(default: 60000)_: An integer that caps the delay between retries. It also caps the delay asked for by a `Retry-After` response header.
 
 All these variables can be viewed with the following commands:
 ```sql
@@ -163,6 +167,7 @@ show pg_net.batch_size;
 show pg_net.ttl;
 show pg_net.database_name;
 show pg_net.username;
+show pg_net.max_timeout_ms;
 show pg_net.retry_base_delay_milliseconds;
 show pg_net.retry_max_delay_milliseconds;
 ```
@@ -211,7 +216,7 @@ net.http_get(
     -- key/values to be included in request headers
     headers jsonb default '{}'::jsonb,
     -- the maximum number of milliseconds the request may take before being cancelled
-    timeout_milliseconds int default 1000,
+    timeout_milliseconds int default 5000,
     -- how many times a failed request will be retried, zero disables retries
     max_retries int default 0,
     -- value for the `Idempotency-Key` header, so a retry is not taken as a new request
@@ -219,10 +224,6 @@ net.http_get(
 )
     -- request_id reference
     returns bigint
-
-    strict
-    volatile
-    parallel safe
     language plpgsql
 ```
 
@@ -265,6 +266,9 @@ SELECT net.http_get(
 ```
 
 ## POST requests
+
+The `Content-Type` header must be `application/json` or a Kafka REST Proxy JSON media type, `application/vnd.kafka.<variant>+json` (for example `application/vnd.kafka.json.v2+json`), so a request can go straight to a Kafka REST Proxy `/topics/<topic>` endpoint.
+
 ### net.http_post function signature
 
 ```sql
@@ -278,7 +282,7 @@ net.http_post(
     -- key/values to be included in request headers
     headers jsonb default '{"Content-Type": "application/json"}'::jsonb,
     -- the maximum number of milliseconds the request may take before being cancelled
-    timeout_milliseconds int default 1000,
+    timeout_milliseconds int default 5000,
     -- how many times a failed request will be retried, zero disables retries
     max_retries int default 0,
     -- value for the `Idempotency-Key` header, so a retry is not taken as a new request
@@ -286,9 +290,6 @@ net.http_post(
 )
     -- request_id reference
     returns bigint
-
-    volatile
-    parallel safe
     language plpgsql
 ```
 ### Examples:
@@ -357,9 +358,9 @@ net.http_delete(
     -- key/values to be included in request headers
     headers jsonb default '{}'::jsonb,
     -- the maximum number of milliseconds the request may take before being cancelled
-    timeout_milliseconds int default 2000,
-    -- optional body of the request
-    body jsonb default NULL,
+    timeout_milliseconds int default 5000,
+    -- body of the DELETE request
+    body jsonb default null,
     -- how many times a failed request will be retried, zero disables retries
     max_retries int default 0,
     -- value for the `Idempotency-Key` header, so a retry is not taken as a new request
@@ -367,12 +368,7 @@ net.http_delete(
 )
     -- request_id reference
     returns bigint
-
-    strict
-    volatile
-    parallel safe
     language plpgsql
-    security definer
 ```
 
 ### Examples:
@@ -449,6 +445,8 @@ Only failures that can plausibly succeed on another attempt:
 
 - Connection failures, DNS resolution failures, timeouts and other transport errors. Errors that won't change on a retry, like an unsupported URL scheme or a failed certificate verification, are not retried.
 - The `408`, `425`, `429` status codes and any `5xx` status code. Every other status code, `404` included, is considered the final answer.
+
+A request that pg_net refuses to send, because a header contains a line break or its timeout is out of range, gets its `ERROR` response right away and is not retried.
 
 ### Making a retry safe to repeat
 

@@ -55,11 +55,11 @@ $ nix develop
 # test on latest pg
 $ xpg test
 
-# test on pg 12
-$ xpg -v 12 test
+# test on pg 14
+$ xpg -v 14 test
 
-# test on pg 13
-$ xpg -v 13 test
+# test on pg 15
+$ xpg -v 15 test
 ```
 
 This will spawn a local db and an nginx server for testing.
@@ -80,6 +80,8 @@ $ PYTEST_ARGS="PYTEST_ARGS="test/test_user_db.py" xpg test
 
 Will run tests in `test/test_user_db.py`, or:
 
+### Writing new tests
+Currently the test suite uses SQLAlchemy for many tests. We are moving away from SQLAlchemy and towards using psycopg directly. Please do not write any new tests using SQLAlchemy.
 
 ### Debugging
 
@@ -126,7 +128,7 @@ $ sudo net-with-gdb
 
 The `net-loadtest` launchs a temporary db and a nginx server, waiting until a number of requests are done, then reporting results (plus process monitoring) at the end.
 
-It takes a two parameters: the number of requests (GETs) and the `pg_net.batch_size`.
+It takes up to four optional parameters: the number of requests (GETs), the `pg_net.batch_size`, and a server delay in ms with its standard deviation in ms (normally distributed). Run `net-loadtest --help` for details.
 
 ```bash
 $ net-loadtest 1000 200

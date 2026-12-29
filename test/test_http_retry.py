@@ -4,8 +4,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from common import (
+    collect_response_sync,
+    http_request,
+    restart_worker,
+    wait_until,
+)
 from sqlalchemy import text
-from common import collect_response_sync, http_request
 
 # ports of the servers this module starts, they only need to not clash with the nginx one
 flaky_port = 8091
@@ -15,6 +20,8 @@ late_port = 8092
 seen = {}
 # the `Idempotency-Key` header each `key` arrived with, one entry per attempt
 idempotency_keys = {}
+# the `User-Agent` header each `key` arrived with, one entry per attempt
+user_agents = {}
 seen_lock = threading.Lock()
 
 
@@ -23,7 +30,9 @@ class FlakyHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         query = parse_qs(urlsplit(self.path).query)
-        param = lambda name, default: query.get(name, [default])[0]
+
+        def param(name, default):
+            return query.get(name, [default])[0]
 
         length = int(self.headers.get("content-length", 0) or 0)
         body = self.rfile.read(length).decode() if length else ""
@@ -33,10 +42,20 @@ class FlakyHandler(BaseHTTPRequestHandler):
         status = int(param("status", "503"))
         delay = float(param("delay", "0"))
 
+        if urlsplit(self.path).path == "/redirect":
+            # a Retry-After on the first hop, which must not be the one obeyed
+            location = "/flaky?" + urlsplit(self.path).query
+            return self.reply(
+                302, "", headers=[("Location", location), ("Retry-After", "300")]
+            )
+
         with seen_lock:
             seen[key] = seen.get(key, 0) + 1
             attempt = seen[key]
-            idempotency_keys.setdefault(key, []).append(self.headers.get("Idempotency-Key"))
+            idempotency_keys.setdefault(key, []).append(
+                self.headers.get("Idempotency-Key")
+            )
+            user_agents.setdefault(key, []).append(self.headers.get("User-Agent"))
 
         # a negative `fail` never succeeds
         failing = fails < 0 or attempt <= fails
@@ -49,7 +68,9 @@ class FlakyHandler(BaseHTTPRequestHandler):
             return self.reply(200, "ok " + self.headers.get("x-echo", "") + " " + body)
 
         if status == 429:
-            return self.reply(429, "slow down", headers=[("Retry-After", param("retry_after", "1"))])
+            return self.reply(
+                429, "slow down", headers=[("Retry-After", param("retry_after", "1"))]
+            )
 
         self.reply(status, "failed")
 
@@ -102,13 +123,17 @@ def retry_row(sess, request_id):
     A request gets a single response no matter how many times it was retried, so the
     count is there to catch a retry leaving an extra row behind.
     """
-    return sess.execute(
-        text("""
+    return (
+        sess.execute(
+            text("""
         select timed_out, attempts, count(*) over () as responses
         from net._http_response where id = :request_id
         """),
-        {"request_id": request_id},
-    ).mappings().fetchone()
+            {"request_id": request_id},
+        )
+        .mappings()
+        .fetchone()
+    )
 
 
 def queue_length(sess, request_id):
@@ -120,11 +145,14 @@ def queue_length(sess, request_id):
 
 def test_no_retries_by_default(sess):
     """a failed request is not retried unless max_retries is given"""
-    request_id = http_request(sess, text(
-        f"""
+    request_id = http_request(
+        sess,
+        text(
+            f"""
         select net.http_get('http://127.0.0.1:{flaky_port}/always?key=default&fail=-1');
     """
-    ))
+        ),
+    )
 
     response = collect_response_sync(sess, request_id)
 
@@ -136,11 +164,14 @@ def test_no_retries_by_default(sess):
 
 def test_retries_until_max_retries_is_reached(sess):
     """a request that keeps failing is attempted max_retries + 1 times and gets a single response"""
-    request_id = http_request(sess, text(
-        f"""
+    request_id = http_request(
+        sess,
+        text(
+            f"""
         select net.http_get('http://127.0.0.1:{flaky_port}/always?key=exhaust&fail=-1', max_retries := 2);
     """
-    ))
+        ),
+    )
 
     response = collect_response_sync(sess, request_id)
     row = retry_row(sess, request_id)
@@ -155,11 +186,14 @@ def test_retries_until_max_retries_is_reached(sess):
 
 def test_stops_retrying_once_the_request_succeeds(sess):
     """retries stop at the first successful attempt"""
-    request_id = http_request(sess, text(
-        f"""
+    request_id = http_request(
+        sess,
+        text(
+            f"""
         select net.http_get('http://127.0.0.1:{flaky_port}/flaky?key=recovers&fail=2', max_retries := 5);
     """
-    ))
+        ),
+    )
 
     response = collect_response_sync(sess, request_id)
 
@@ -170,8 +204,10 @@ def test_stops_retrying_once_the_request_succeeds(sess):
 
 def test_retries_a_post_with_its_headers_and_body(sess):
     """a retried request is sent again with the same headers and body"""
-    request_id = http_request(sess, text(
-        f"""
+    request_id = http_request(
+        sess,
+        text(
+            f"""
         select net.http_post(
             url := 'http://127.0.0.1:{flaky_port}/flaky?key=post&fail=1',
             body := '{{"hello": "world"}}'::jsonb,
@@ -179,7 +215,8 @@ def test_retries_a_post_with_its_headers_and_body(sess):
             max_retries := 1
         );
     """
-    ))
+        ),
+    )
 
     response = collect_response_sync(sess, request_id)
 
@@ -191,8 +228,10 @@ def test_retries_a_post_with_its_headers_and_body(sess):
 
 def test_sends_the_same_idempotency_key_on_every_attempt(sess):
     """the idempotency_key lets the server tell a retry apart from a new request"""
-    request_id = http_request(sess, text(
-        f"""
+    request_id = http_request(
+        sess,
+        text(
+            f"""
         select net.http_post(
             url := 'http://127.0.0.1:{flaky_port}/flaky?key=idempotent&fail=2',
             body := '{{"hello": "world"}}'::jsonb,
@@ -200,7 +239,8 @@ def test_sends_the_same_idempotency_key_on_every_attempt(sess):
             idempotency_key := 'a-stable-key'
         );
     """
-    ))
+        ),
+    )
 
     response = collect_response_sync(sess, request_id)
 
@@ -211,15 +251,18 @@ def test_sends_the_same_idempotency_key_on_every_attempt(sess):
 
 def test_idempotency_key_replaces_a_header_of_any_case(sess):
     """the argument wins over an Idempotency-Key already present on the headers"""
-    request_id = http_request(sess, text(
-        f"""
+    request_id = http_request(
+        sess,
+        text(
+            f"""
         select net.http_get(
             url := 'http://127.0.0.1:{flaky_port}/flaky?key=idempotent-header',
             headers := '{{"idempotency-key": "from-the-headers"}}'::jsonb,
             idempotency_key := 'from-the-argument'
         );
     """
-    ))
+        ),
+    )
 
     assert collect_response_sync(sess, request_id)["status"] == "SUCCESS"
     assert idempotency_keys_of("idempotent-header") == ["from-the-argument"]
@@ -227,11 +270,14 @@ def test_idempotency_key_replaces_a_header_of_any_case(sess):
 
 def test_no_idempotency_key_is_sent_by_default(sess):
     """the header is only sent when the argument is given"""
-    request_id = http_request(sess, text(
-        f"""
+    request_id = http_request(
+        sess,
+        text(
+            f"""
         select net.http_get('http://127.0.0.1:{flaky_port}/flaky?key=no-idempotency');
     """
-    ))
+        ),
+    )
 
     assert collect_response_sync(sess, request_id)["status"] == "SUCCESS"
     assert idempotency_keys_of("no-idempotency") == [None]
@@ -239,11 +285,14 @@ def test_no_idempotency_key_is_sent_by_default(sess):
 
 def test_does_not_retry_a_non_retryable_status(sess):
     """statuses that won't change on a retry, like 404, are returned right away"""
-    request_id = http_request(sess, text(
-        f"""
+    request_id = http_request(
+        sess,
+        text(
+            f"""
         select net.http_get('http://127.0.0.1:{flaky_port}/always?key=notfound&fail=-1&status=404', max_retries := 3);
     """
-    ))
+        ),
+    )
 
     response = collect_response_sync(sess, request_id)
 
@@ -254,31 +303,37 @@ def test_does_not_retry_a_non_retryable_status(sess):
 
 def test_retries_a_timed_out_request(sess):
     """a request that times out is attempted again"""
-    request_id = http_request(sess, text(
-        f"""
+    request_id = http_request(
+        sess,
+        text(
+            f"""
         select net.http_get(
             url := 'http://127.0.0.1:{flaky_port}/flaky?key=timeout&fail=1&delay=2',
             timeout_milliseconds := 500,
             max_retries := 1
         );
     """
-    ))
+        ),
+    )
 
     response = collect_response_sync(sess, request_id)
     row = retry_row(sess, request_id)
 
     assert response["status_code"] == 200
-    assert row["timed_out"] == False
+    assert row["timed_out"] is False
     assert row["attempts"] == 2
 
 
 def test_retries_a_connection_refused_until_the_server_is_up(sess):
     """transport errors are retried, so a request survives a server that is momentarily down"""
-    request_id = http_request(sess, text(
-        f"""
+    request_id = http_request(
+        sess,
+        text(
+            f"""
         select net.http_get('http://127.0.0.1:{late_port}/flaky?key=late', max_retries := 5);
     """
-    ))
+        ),
+    )
 
     server = None
     try:
@@ -297,18 +352,23 @@ def test_retries_a_connection_refused_until_the_server_is_up(sess):
 def test_honors_the_retry_after_header(sess, autocommit_sess):
     """a Retry-After header takes precedence over the exponential backoff"""
     # a backoff this long makes it obvious that the Retry-After delay is the one being used
-    autocommit_sess.execute(text("alter system set pg_net.retry_base_delay_milliseconds = 300000"))
+    autocommit_sess.execute(
+        text("alter system set pg_net.retry_base_delay_milliseconds = 300000")
+    )
     autocommit_sess.execute(text("select pg_reload_conf()"))
 
     try:
-        request_id = http_request(sess, text(
-            f"""
+        request_id = http_request(
+            sess,
+            text(
+                f"""
             select net.http_get(
                 'http://127.0.0.1:{flaky_port}/always?key=retry-after&fail=1&status=429&retry_after=1',
                 max_retries := 1
             );
         """
-        ))
+            ),
+        )
 
         started = time.monotonic()
 
@@ -320,17 +380,224 @@ def test_honors_the_retry_after_header(sess, autocommit_sess):
         assert retry_row(sess, request_id)["attempts"] == 2
         assert elapsed < 60
     finally:
-        autocommit_sess.execute(text("alter system reset pg_net.retry_base_delay_milliseconds"))
+        autocommit_sess.execute(
+            text("alter system reset pg_net.retry_base_delay_milliseconds")
+        )
         autocommit_sess.execute(text("select pg_reload_conf()"))
 
 
 def test_max_retries_cannot_be_negative(sess):
     """the queue rejects a negative max_retries"""
     with pytest.raises(Exception) as execinfo:
-        sess.execute(text(
-            f"""
+        sess.execute(
+            text(
+                f"""
             select net.http_get('http://127.0.0.1:{flaky_port}/', max_retries := -1);
         """
-        ))
+            )
+        )
 
     assert "http_request_queue_max_retries_check" in str(execinfo.value)
+
+
+@pytest.fixture
+def long_backoff(autocommit_sess):
+    """A backoff long enough that a retry only happens if something else asks for less"""
+    autocommit_sess.execute(
+        text("alter system set pg_net.retry_base_delay_milliseconds = 300000")
+    )
+    autocommit_sess.execute(text("select pg_reload_conf()"))
+    yield
+    autocommit_sess.execute(
+        text("alter system reset pg_net.retry_base_delay_milliseconds")
+    )
+    autocommit_sess.execute(text("select pg_reload_conf()"))
+
+
+def test_a_rejected_request_is_never_retried(sess):
+    """a request with CR/LF in a header is not sent, so there is nothing to retry"""
+    request_id = http_request(
+        sess,
+        text(
+            f"""
+        select net.http_get(
+            url := 'http://127.0.0.1:{flaky_port}/flaky?key=rejected',
+            headers := jsonb_build_object('x-bad', E'a\\r\\nb'),
+            max_retries := 3
+        );
+    """
+        ),
+    )
+
+    response = collect_response_sync(sess, request_id)
+    row = retry_row(sess, request_id)
+
+    assert response["status"] == "ERROR"
+    assert row["attempts"] == 1
+    assert row["responses"] == 1
+    assert request_count("rejected") == 0
+    assert queue_length(sess, request_id) == 0
+
+
+def test_honors_the_retry_after_of_the_final_redirect_hop(sess, long_backoff):
+    """after a redirect, Retry-After is read from the response that asked for the retry"""
+    request_id = http_request(
+        sess,
+        text(
+            f"""
+        select net.http_get(
+            'http://127.0.0.1:{flaky_port}/redirect?key=redirected&fail=1&status=429&retry_after=1',
+            max_retries := 1
+        );
+    """
+        ),
+    )
+
+    started = time.monotonic()
+
+    response = collect_response_sync(sess, request_id)
+
+    assert response["status_code"] == 200
+    assert retry_row(sess, request_id)["attempts"] == 2
+    # the first hop asks for 300 seconds, capped by retry_max_delay_milliseconds to 60
+    assert time.monotonic() - started < 30
+
+
+def test_every_attempt_keeps_the_user_agent_and_idempotency_key(sess):
+    """headers that override a default survive the request being queued again"""
+    request_id = http_request(
+        sess,
+        text(
+            f"""
+        select net.http_get(
+            url := 'http://127.0.0.1:{flaky_port}/flaky?key=agent&fail=2',
+            headers := '{{"User-Agent": "my-agent"}}'::jsonb,
+            max_retries := 2,
+            idempotency_key := 'agent-key'
+        );
+    """
+        ),
+    )
+
+    assert collect_response_sync(sess, request_id)["status_code"] == 200
+    assert user_agents["agent"] == ["my-agent"] * 3
+    assert idempotency_keys_of("agent") == ["agent-key"] * 3
+
+
+def test_a_requeued_request_keeps_its_timeout(sess, long_backoff):
+    """the timeout the caller asked for is what goes back on the queue"""
+    request_id = http_request(
+        sess,
+        text(
+            f"""
+        select net.http_get(
+            url := 'http://127.0.0.1:{flaky_port}/always?key=requeued&fail=-1',
+            timeout_milliseconds := 1234,
+            max_retries := 1
+        );
+    """
+        ),
+    )
+
+    def requeued():
+        sess.rollback()
+        return (
+            sess.execute(
+                text("""
+            select timeout_milliseconds, next_attempt_at > clock_timestamp() + interval '50 seconds' as delayed
+            from net.http_request_queue where id = :request_id and attempts = 1
+            """),
+                {"request_id": request_id},
+            )
+            .mappings()
+            .fetchone()
+        )
+
+    wait_until(requeued, lambda row: row is not None)
+
+    row = requeued()
+    assert row["timeout_milliseconds"] == 1234
+    assert row["delayed"]
+
+
+def test_a_retry_over_the_lowered_max_timeout_is_rejected(sess, autocommit_sess):
+    """every attempt is checked against pg_net.max_timeout_ms, and the rejection counts it"""
+    autocommit_sess.execute(
+        text("alter system set pg_net.retry_base_delay_milliseconds = 3000")
+    )
+    autocommit_sess.execute(text("select pg_reload_conf()"))
+
+    try:
+        request_id = http_request(
+            sess,
+            text(
+                f"""
+            select net.http_get(
+                url := 'http://127.0.0.1:{flaky_port}/always?key=lowered&fail=-1',
+                timeout_milliseconds := 1234,
+                max_retries := 3
+            );
+        """
+            ),
+        )
+
+        wait_until(lambda: request_count("lowered"), lambda count: count == 1)
+
+        autocommit_sess.execute(text("alter system set pg_net.max_timeout_ms = 1000"))
+        autocommit_sess.execute(text("select pg_reload_conf()"))
+
+        response = collect_response_sync(sess, request_id)
+        row = retry_row(sess, request_id)
+
+        assert response["status"] == "ERROR"
+        assert "pg_net.max_timeout_ms" in response["message"]
+        assert row["attempts"] == 2
+        assert request_count("lowered") == 1
+    finally:
+        autocommit_sess.execute(
+            text("alter system reset pg_net.retry_base_delay_milliseconds")
+        )
+        autocommit_sess.execute(text("alter system reset pg_net.max_timeout_ms"))
+        autocommit_sess.execute(text("select pg_reload_conf()"))
+
+
+def test_requests_wait_for_the_extension_to_be_updated(sess, autocommit_sess):
+    """a library newer than the extension leaves requests on the queue until the update"""
+
+    def worker_process():
+        return autocommit_sess.execute(
+            text("""
+            select pid, backend_start from pg_stat_activity
+            where backend_type ilike '%pg_net%';
+        """)
+        ).fetchall()
+
+    # a restart left over from an earlier test must not show up as a crash below
+    restart_worker(autocommit_sess)
+
+    autocommit_sess.execute(text("drop extension pg_net cascade"))
+    autocommit_sess.execute(text("create extension pg_net version '0.20.6'"))
+
+    worker_before = worker_process()
+
+    request_id = http_request(
+        sess,
+        text(
+            f"""
+        select net.http_get('http://127.0.0.1:{flaky_port}/flaky?key=outdated');
+    """
+        ),
+    )
+
+    time.sleep(2.5)
+
+    # a worker that fails on the old schema is restarted and leaves the queue intact too
+    assert worker_process() == worker_before
+    assert queue_length(sess, request_id) == 1
+    assert request_count("outdated") == 0
+    sess.rollback()
+
+    autocommit_sess.execute(text("alter extension pg_net update"))
+
+    wait_until(lambda: request_count("outdated"), lambda count: count == 1)
+    assert collect_response_sync(sess, request_id)["status_code"] == 200
