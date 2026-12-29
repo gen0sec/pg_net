@@ -135,11 +135,11 @@ RETURNS void
 LANGUAGE plpgsql
 AS $$
 begin
-  if not exists (select pid from pg_stat_activity where backend_type ilike '%pg_net%') then
+  if not exists (select pid from pg_stat_activity where backend_type ilike '%pg_net%' and datname = current_database()) then
     raise exception using
       message = 'the pg_net background worker is not up'
-    , detail  = 'the pg_net background worker is down due to an internal error and cannot process requests'
-    , hint    = 'make sure that you didn''t modify any of pg_net internal tables';
+    , detail  = 'no pg_net background worker is connected to this database'
+    , hint    = 'check that the database is listed in pg_net.database_name and see the server log';
   end if;
 end
 $$;

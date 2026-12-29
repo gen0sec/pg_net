@@ -30,6 +30,7 @@
 #include <storage/latch.h>
 #include <storage/proc.h>
 #include <storage/shmem.h>
+#include <storage/spin.h>
 #include <tcop/utility.h>
 #include <tsearch/ts_locale.h>
 #include <utils/acl.h>

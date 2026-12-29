@@ -89,19 +89,40 @@ static void SetSharedLatch(WorkerSlot *slot) {
   if (latch) SetLatch(latch);
 }
 
+// a slot is in use while a worker is registered for it or owns it
+static bool is_active(WorkerSlot *slot) {
+  return pg_atomic_read_u32(&slot->registered) || pg_atomic_read_u32(&slot->pid);
+}
+
 PG_FUNCTION_INFO_V1(worker_restart);
 Datum worker_restart(__attribute__((unused)) PG_FUNCTION_ARGS) {
   bool result = DatumGetBool(DirectFunctionCall1(pg_reload_conf, (Datum)NULL)); // reload the config
-  WorkerSlot *slot = &net_shared->slots[0];
-  pg_atomic_write_u32(&slot->connect_failures, 0);
-  pg_atomic_write_u32(&slot->got_restart, 1);
-  SetSharedLatch(slot);
+
+  Latch *latches[NET_MAX_DATABASES];
+  int    nlatches = 0;
+
+  SpinLockAcquire(&net_shared->mutex);
+  for (int i = 0; i < NET_MAX_DATABASES; i++) {
+    WorkerSlot *slot = &net_shared->slots[i];
+    if (!is_active(slot)) continue;
+
+    pg_atomic_write_u32(&slot->connect_failures, 0);
+    pg_atomic_write_u32(&slot->got_restart, 1);
+    if (slot->latch) latches[nlatches++] = slot->latch;
+  }
+  SpinLockRelease(&net_shared->mutex);
+
+  for (int i = 0; i < nlatches; i++)
+    SetLatch(latches[i]);
+
   PG_RETURN_BOOL(result); // TODO is not necessary to return a bool here, but we do it to maintain
                           // backward compatibility
 }
 
-// running, or unable to connect until something changes
+// unused, running, or unable to connect until something changes
 static bool is_settled(WorkerSlot *slot) {
+  if (!is_active(slot)) return true;
+
   uint32 status = pg_atomic_read_u32(&slot->status);
   return status == WS_RUNNING || status == WS_UNAVAILABLE;
 }
@@ -120,9 +141,29 @@ static void wait_until_settled(WorkerSlot *slot) {
 
 PG_FUNCTION_INFO_V1(wait_until_running);
 Datum wait_until_running(__attribute__((unused)) PG_FUNCTION_ARGS) {
-  wait_until_settled(&net_shared->slots[0]);
+  // the first worker registers the others before it settles
+  for (int i = 0; i < NET_MAX_DATABASES; i++)
+    wait_until_settled(&net_shared->slots[i]);
 
   PG_RETURN_VOID();
+}
+
+// the slot of the worker connected to this backend's database, NULL if there is none
+static WorkerSlot *find_database_slot(void) {
+  static int cached = 0;
+
+  // a worker publishes its database before its first scan, which sees what was committed earlier
+  pg_memory_barrier();
+
+  for (int n = 0; n < NET_MAX_DATABASES; n++) {
+    int i = (cached + n) % NET_MAX_DATABASES;
+    if (pg_atomic_read_u32(&net_shared->slots[i].dboid) == MyDatabaseId) {
+      cached = i;
+      return &net_shared->slots[i];
+    }
+  }
+
+  return NULL;
 }
 
 // only wake at commit time to prevent excessive and unnecessary wakes.
@@ -135,9 +176,9 @@ static void wake_at_commit(XactEvent event, __attribute__((unused)) void *arg) {
   case XACT_EVENT_COMMIT:
   case XACT_EVENT_PARALLEL_COMMIT:
     if (wake_commit_cb_active) {
-      WorkerSlot *slot     = &net_shared->slots[0];
+      WorkerSlot *slot     = find_database_slot();
       uint32      expected = 0;
-      bool        success  = pg_atomic_compare_exchange_u32(&slot->should_wake, &expected, 1);
+      bool success = slot && pg_atomic_compare_exchange_u32(&slot->should_wake, &expected, 1);
 
       if (success) {
         // only wake the worker on first put, so if many concurrent wakes come we only
@@ -199,6 +240,8 @@ static void publish_state(WorkerStatus s) {
 // Runs on every exit, a FATAL included, while the process can still broadcast
 static void net_before_shmem_exit(__attribute__((unused)) int   code,
                                   __attribute__((unused)) Datum arg) {
+  if (!my_slot) return;
+
   uint32 failures = pg_atomic_read_u32(&my_slot->connect_failures);
   if (connecting && failures < net_max_connect_failures)
     // loses against a concurrent reset by net.worker_restart()
@@ -212,6 +255,9 @@ static void net_before_shmem_exit(__attribute__((unused)) int   code,
 }
 
 static void net_on_exit(__attribute__((unused)) int code, __attribute__((unused)) Datum arg) {
+  if (!my_slot) return;
+
+  pg_atomic_write_u32(&my_slot->dboid, InvalidOid);
   pg_atomic_write_u32(&my_slot->should_wake,
                       1); // ensure the remaining work will continue since we'll restart
 
@@ -229,6 +275,8 @@ static void net_on_exit(__attribute__((unused)) int code, __attribute__((unused)
   // Must be closed after curl cleanup functions because they depend
   // on epfd being valid
   event_monitor_close();
+
+  pg_atomic_write_u32(&my_slot->pid, 0); // releases the slot and the database name
 }
 
 // wait according to the wait type while ensuring interrupts are processed while waiting
@@ -285,6 +333,165 @@ static void wait_before_connecting(void) {
   if (should_restart) proc_exit(EXIT_FAILURE);
 }
 
+// Splits a pg_net.database_name value into names that point into `raw`, which is modified.
+// Returns NULL, or what is wrong with the value.
+static const char *split_database_names(char *raw, List **names) {
+  if (!SplitGUCList(raw, ',', names)) return "List syntax is invalid.";
+
+  if (list_length(*names) > NET_MAX_DATABASES)
+    return psprintf("At most %d databases can be listed.", NET_MAX_DATABASES);
+
+  for (int i = 0; i < list_length(*names); i++) {
+    const char *name = list_nth(*names, i);
+
+    if (name[0] == '\0') return "A database name is empty.";
+    if (strlen(name) >= NAMEDATALEN) return psprintf("Database name \"%s\" is too long.", name);
+
+    for (int j = 0; j < i; j++)
+      if (strcmp(name, list_nth(*names, j)) == 0)
+        return psprintf("Database \"%s\" is listed more than once.", name);
+  }
+
+  return NULL;
+}
+
+static BackgroundWorker net_worker(int slot_index) {
+  return (BackgroundWorker){
+    .bgw_flags         = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION,
+    .bgw_start_time    = BgWorkerStart_RecoveryFinished,
+    .bgw_library_name  = "pg_net",
+    .bgw_function_name = "pg_net_worker",
+    .bgw_name          = "pg_net " EXTVERSION " worker",
+    .bgw_restart_time  = net_worker_restart_time_sec,
+    .bgw_main_arg      = Int32GetDatum(slot_index),
+  };
+}
+
+// Takes ownership of the slot. Ends the process if the slot has an owner already or if the list no
+// longer needs it.
+static void claim_slot(int slot_index, int ndatabases) {
+  WorkerSlot *slot = &net_shared->slots[slot_index];
+  // the static worker of the first slot is never a duplicate or surplus
+  bool dynamic = slot_index > 0;
+  bool surplus = dynamic && slot_index >= ndatabases;
+
+  SpinLockAcquire(&net_shared->mutex);
+
+  // a crash restart keeps the registrations, so the first worker can register a second one
+  if (dynamic && pg_atomic_read_u32(&slot->pid)) {
+    SpinLockRelease(&net_shared->mutex);
+    proc_exit(EXIT_SUCCESS); // the postmaster forgets a worker that exits successfully
+  }
+
+  pg_atomic_write_u32(&slot->pid, (uint32)MyProcPid);
+  pg_atomic_write_u32(&slot->registered, 1);
+  slot->dbname[0] = '\0';
+  slot->latch     = &MyProc->procLatch;
+
+  // a pending restart means the list may be newer than the one this process has
+  if (surplus && !pg_atomic_read_u32(&slot->got_restart)) {
+    pg_atomic_write_u32(&slot->status, WS_NOT_YET);
+    pg_atomic_write_u32(&slot->should_wake, 1);
+    pg_atomic_write_u32(&slot->connect_failures, 0);
+    pg_atomic_write_u32(&slot->registered, 0);
+    pg_atomic_write_u32(&slot->pid, 0);
+    slot->latch = NULL;
+    SpinLockRelease(&net_shared->mutex);
+
+    ConditionVariableBroadcast(&net_shared->cv);
+    proc_exit(EXIT_SUCCESS);
+  }
+
+  SpinLockRelease(&net_shared->mutex);
+
+  my_slot = slot;
+
+  if (surplus) {
+    pg_atomic_write_u32(&my_slot->got_restart, 0);
+    proc_exit(EXIT_FAILURE);
+  }
+}
+
+static void register_workers(List *databases) {
+  for (int i = 1; i < list_length(databases); i++) {
+    WorkerSlot *slot = &net_shared->slots[i];
+
+    SpinLockAcquire(&net_shared->mutex);
+    bool registered = pg_atomic_exchange_u32(&slot->registered, 1);
+    SpinLockRelease(&net_shared->mutex);
+
+    if (registered) continue;
+
+    BackgroundWorker worker = net_worker(i);
+    if (!RegisterDynamicBackgroundWorker(&worker, NULL)) {
+      SpinLockAcquire(&net_shared->mutex);
+      pg_atomic_write_u32(&slot->registered, 0);
+      SpinLockRelease(&net_shared->mutex);
+      ConditionVariableBroadcast(&net_shared->cv);
+
+      ereport(WARNING,
+              errmsg("could not start a pg_net worker for database \"%s\"",
+                     (char *)list_nth(databases, i)),
+              errhint("Raise max_worker_processes, which needs a server restart."));
+    }
+  }
+}
+
+// Two workers connected to one database would send its requests twice. After the list is reordered
+// the previous worker of the database can still be running, so ask it to restart and wait for it.
+static void acquire_database_name(const char *name) {
+  uint32 asked   = 0; // pid of the holder that was asked to restart
+  bool   waiting = false;
+
+  for (;;) {
+    uint32 holder = 0;
+    Latch *latch  = NULL;
+
+    SpinLockAcquire(&net_shared->mutex);
+    for (int i = 0; i < NET_MAX_DATABASES && !holder; i++) {
+      WorkerSlot *other = &net_shared->slots[i];
+      uint32      pid   = pg_atomic_read_u32(&other->pid);
+
+      if (other == my_slot || !pid || strcmp(other->dbname, name) != 0) continue;
+
+      holder = pid;
+      if (pid != asked && pg_atomic_read_u32(&other->status) != WS_EXITED) {
+        pg_atomic_write_u32(&other->got_restart, 1);
+        latch = other->latch;
+        asked = pid;
+      }
+    }
+    if (!holder) strlcpy(my_slot->dbname, name, NAMEDATALEN);
+    SpinLockRelease(&net_shared->mutex);
+
+    if (!holder) return;
+    if (latch) SetLatch(latch);
+
+    if (!waiting) {
+      publish_state(WS_NOT_YET);
+      ereport(LOG, errmsg("waiting for another pg_net worker to leave database \"%s\"", name));
+      waiting = true;
+    }
+
+    bool should_restart = false;
+    wait_while_processing_interrupts(WORKER_WAIT_ONE_SECOND, &should_restart);
+    if (should_restart) proc_exit(EXIT_FAILURE);
+  }
+}
+
+// An empty list serves no database, wait for a restart that brings a new one
+static void wait_for_a_database(void) {
+  ereport(LOG, errmsg("pg_net.database_name is empty, no database is served"));
+  publish_state(WS_UNAVAILABLE);
+
+  // a flag set before the slot was claimed comes without a latch
+  bool should_restart = pg_atomic_exchange_u32(&my_slot->got_restart, 0);
+  while (!should_restart)
+    wait_while_processing_interrupts(WORKER_WAIT_NO_TIMEOUT, &should_restart);
+
+  proc_exit(EXIT_FAILURE);
+}
+
 static ExtensionLock lock_extension(Oid ext_table_oids[static total_extension_tables]) {
   Oid net_oid = get_namespace_oid("net", true);
 
@@ -332,22 +539,40 @@ static void unlock_extension(Oid ext_table_oids[static total_extension_tables]) 
   UnlockRelationOid(ext_table_oids[1], AccessShareLock);
 }
 
-void pg_net_worker(__attribute__((unused)) Datum main_arg) {
-  my_slot        = &net_shared->slots[0];
-  my_slot->latch = &MyProc->procLatch;
+void pg_net_worker(Datum main_arg) {
+  int slot_index = DatumGetInt32(main_arg);
+
   on_proc_exit(net_on_exit, 0);
   before_shmem_exit(net_before_shmem_exit, 0);
 
   pqsignal(SIGTERM, handle_sigterm);
   pqsignal(SIGHUP, handle_sighup);
+
+  // the check hook has accepted the value
+  List *databases = NIL;
+  (void)split_database_names(MemoryContextStrdup(TopMemoryContext, guc_database_name), &databases);
+
+  claim_slot(slot_index, list_length(databases));
+
+  // the handlers need the slot, signals stay blocked until it is claimed
   BackgroundWorkerUnblockSignals();
+
+  if (databases == NIL) wait_for_a_database();
+
+  // before connecting, a missing first database must not stop the others
+  if (slot_index == 0) register_workers(databases);
 
   wait_before_connecting();
 
+  const char *database_name = list_nth(databases, slot_index);
+  acquire_database_name(database_name);
+
   connecting = true;
-  BackgroundWorkerInitializeConnection(guc_database_name, guc_username, 0);
+  BackgroundWorkerInitializeConnection(database_name, guc_username, 0);
   connecting = false;
   pg_atomic_write_u32(&my_slot->connect_failures, 0);
+  // an exchange is a full barrier, a commit from now on either finds this slot or is scanned
+  pg_atomic_exchange_u32(&my_slot->dboid, MyDatabaseId);
 
   pgstat_report_appname("pg_net " EXTVERSION); // set appname for pg_stat_activity
 
@@ -355,7 +580,7 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
        "pg_net worker started with a config of: pg_net.ttl=%s, pg_net.batch_size=%d, "
        "pg_net.username=%s, pg_net.database_name=%s, "
        "pg_net.retry_base_delay_milliseconds=%d, pg_net.retry_max_delay_milliseconds=%d",
-       guc_ttl, guc_batch_size, guc_username, guc_database_name, guc_retry_base_delay_milliseconds,
+       guc_ttl, guc_batch_size, guc_username, database_name, guc_retry_base_delay_milliseconds,
        guc_retry_max_delay_milliseconds);
 
   int curl_ret = curl_global_init(CURL_GLOBAL_ALL);
@@ -581,6 +806,23 @@ void pg_net_worker(__attribute__((unused)) Datum main_arg) {
   proc_exit(EXIT_FAILURE);
 }
 
+// Syntax only, it also runs in the postmaster where the catalogs can't be read
+static bool check_database_name(char **newval, __attribute__((unused)) void **extra,
+                                __attribute__((unused)) GucSource source) {
+  if (*newval == NULL) return true;
+
+  char       *raw     = pstrdup(*newval);
+  List       *names   = NIL;
+  const char *problem = split_database_names(raw, &names);
+
+  if (problem) GUC_check_errdetail("%s", problem);
+
+  list_free(names);
+  pfree(raw);
+
+  return problem == NULL;
+}
+
 // GUC check hook for pg_net.ttl. The value is parsed with interval_in so that an invalid value is
 // rejected at SET/ALTER SYSTEM/config-reload time instead of making the worker fail when it tries
 // to delete expired responses. Negative intervals are rejected too since they'd expire every
@@ -649,9 +891,15 @@ static void net_shmem_startup(void) {
       pg_atomic_init_u32(&slot->got_restart, 0);
       pg_atomic_init_u32(&slot->status, WS_NOT_YET);
       pg_atomic_init_u32(&slot->connect_failures, 0);
+      pg_atomic_init_u32(&slot->dboid, InvalidOid);
       pg_atomic_init_u32(&slot->should_wake, 1);
-      slot->latch = NULL;
+      pg_atomic_init_u32(&slot->pid, 0);
+      pg_atomic_init_u32(&slot->registered, i == 0); // the static worker
+      slot->latch     = NULL;
+      slot->dbname[0] = '\0';
     }
+
+    SpinLockInit(&net_shared->mutex);
 
     ConditionVariableInit(&net_shared->cv);
   }
@@ -670,14 +918,8 @@ void _PG_init(void) {
                     "configuration variable in postgresql.conf."));
   }
 
-  RegisterBackgroundWorker(&(BackgroundWorker){
-    .bgw_flags         = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION,
-    .bgw_start_time    = BgWorkerStart_RecoveryFinished,
-    .bgw_library_name  = "pg_net",
-    .bgw_function_name = "pg_net_worker",
-    .bgw_name          = "pg_net " EXTVERSION " worker",
-    .bgw_restart_time  = net_worker_restart_time_sec,
-  });
+  BackgroundWorker worker = net_worker(0);
+  RegisterBackgroundWorker(&worker);
 
 #if PG15_GTE
   prev_shmem_request_hook = shmem_request_hook;
@@ -717,9 +959,9 @@ void _PG_init(void) {
       "also caps the delay asked for by a Retry-After response header",
       &guc_retry_max_delay_milliseconds, 60000, 0, 86400000, PGC_SIGHUP, 0, NULL, NULL, NULL);
 
-  DefineCustomStringVariable("pg_net.database_name", "Database where the worker will connect to",
-                             NULL, &guc_database_name, "postgres", PGC_SU_BACKEND, 0, NULL, NULL,
-                             NULL);
+  DefineCustomStringVariable("pg_net.database_name", "Databases to serve, separated by commas",
+                             NULL, &guc_database_name, "postgres", PGC_SU_BACKEND, 0,
+                             check_database_name, NULL, NULL);
 
   DefineCustomStringVariable("pg_net.username", "Connection user for the worker", NULL,
                              &guc_username, NULL, PGC_SU_BACKEND, 0, NULL, NULL, NULL);
