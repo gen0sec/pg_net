@@ -146,6 +146,13 @@ alter extension pg_net update;
 
 Until that runs, the worker logs a warning and leaves the requests on the queue, it starts processing them as soon as the extension is updated.
 
+Updating from a version before 0.21.0 drops and recreates `net.http_get`, `net.http_post` and `net.http_delete`:
+
+- Custom grants and revokes on them are lost, as are `ALTER FUNCTION` settings. They must be applied again. `PUBLIC` can execute the new functions, even where that was revoked before, unless `ALTER DEFAULT PRIVILEGES` says otherwise.
+- A view, materialized view or `BEGIN ATOMIC` function that calls one of them makes the update fail. Drop it first and create it again afterwards.
+
+Updating to 0.22.0 also resets the `ALTER FUNCTION` settings of `net.http_collect_response` and `net._http_collect_response`; grants on these two are kept.
+
 ---
 
 # Extension Configuration
