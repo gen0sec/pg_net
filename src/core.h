@@ -4,6 +4,8 @@
 #define DEFAULT_MAX_TIMEOUT_MS 600000
 // seconds, same as libcurl's default for CURLOPT_MAXAGE_CONN
 #define DEFAULT_MAX_IDLE_CONN_AGE 118
+// worker state slots in shared memory, only the first one is in use
+#define NET_MAX_DATABASES 32
 
 // pg_net.max_timeout_ms
 extern int guc_max_timeout_ms;
@@ -17,16 +19,20 @@ typedef enum {
   WS_EXITED,
 } WorkerStatus;
 
-// The state of the background worker stored in shared memory.
+// The state of one background worker stored in shared memory.
 // It is used to communicate between the background worker process
 // and other backends.
 typedef struct {
   pg_atomic_uint32 got_restart;
   pg_atomic_uint32 should_wake;
   pg_atomic_uint32 status;
-  Latch *volatile shared_latch;
-  ConditionVariable cv; // required to publish the state of the worker to other backends
-} WorkerState;
+  Latch *volatile latch;
+} WorkerSlot;
+
+typedef struct {
+  ConditionVariable cv; // required to publish the state of the workers to other backends
+  WorkerSlot        slots[NET_MAX_DATABASES];
+} NetShared;
 
 // A row coming from the http_request_queue
 typedef struct {
