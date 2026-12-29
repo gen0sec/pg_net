@@ -151,6 +151,23 @@ def test_missing_database_backs_off(autocommit_sess, missing_database):
     )
 
 
+def test_missing_database_backs_off_after_repeated_restarts(
+    autocommit_sess, missing_database
+):
+    restart(autocommit_sess)
+    wait_until(
+        lambda: worker_pids(autocommit_sess),
+        lambda pids: not pids,
+        sleep_interval=0.02,
+        description="the worker to exit",
+    )
+    # nobody is there to see this one until the next worker starts
+    restart(autocommit_sess)
+
+    time.sleep(9)
+    assert 3 <= failed_connects(missing_database) <= 5
+
+
 def test_worker_terminated_while_it_waits_stays_unavailable(
     autocommit_sess, missing_database
 ):
@@ -187,13 +204,23 @@ def test_worker_restart_retries_a_missing_database_at_once(
     )
 
 
-def test_request_committed_while_the_worker_restarts_is_processed(
+def test_requests_are_processed_while_the_worker_keeps_restarting(
     sess, autocommit_sess
 ):
-    for _ in range(10):
+    restart(autocommit_sess)
+    request_id = request(sess)
+
+    def restart_and_count():
         restart(autocommit_sess)
-        request_id = request(sess)
-        wait_for_responses(autocommit_sess, [request_id], 1)
+        return response_count(autocommit_sess, [request_id])
+
+    wait_until(
+        restart_and_count,
+        lambda count: count == 1,
+        timeout=15,
+        sleep_interval=0.3,
+        description="a response in spite of the restarts",
+    )
 
 
 def test_requests_left_on_the_queue_by_a_restart_are_processed(

@@ -204,6 +204,9 @@ static void net_before_shmem_exit(__attribute__((unused)) int   code,
     // loses against a concurrent reset by net.worker_restart()
     pg_atomic_compare_exchange_u32(&my_slot->connect_failures, &failures, failures + 1);
 
+  // the next process is the restart, a flag left set would make it skip its wait
+  if (connecting) pg_atomic_write_u32(&my_slot->got_restart, 0);
+
   // also when terminated while it waits to connect again
   publish_state(connecting || failures > 0 ? WS_UNAVAILABLE : WS_EXITED);
 }
@@ -253,10 +256,13 @@ static void wait_while_processing_interrupts(WorkerWait ww, bool *should_restart
   }
 }
 
-// A failed connect is FATAL, so the wait before the next attempt happens in the next process. It
-// also exits on a restart requested while there was no process to signal.
+// A failed connect is FATAL, so the wait before the next attempt happens in the next process.
 static void wait_before_connecting(void) {
-  bool   should_restart = pg_atomic_exchange_u32(&my_slot->got_restart, 0);
+  // Leave a pending restart to the main loop, which first processes a batch. Exiting here would
+  // stop all processing while restarts keep coming.
+  if (pg_atomic_read_u32(&my_slot->got_restart)) return;
+
+  bool   should_restart = false;
   uint32 failures       = pg_atomic_read_u32(&my_slot->connect_failures);
 
   // the postmaster's restart delay already covers the start of each interval
