@@ -45,7 +45,9 @@ def requeued(autocommit_sess, request_id):
             {"request_id": request_id},
         ).scalar_one()
 
-    wait_until(fetch, lambda count: count == 1, description="the request to be requeued")
+    wait_until(
+        fetch, lambda count: count == 1, description="the request to be requeued"
+    )
 
 
 @pytest.fixture
@@ -78,7 +80,9 @@ def test_a_request_made_while_a_table_is_locked_is_sent_after(
 
         request_id = http_request(
             sess,
-            text("select net.http_get('http://localhost:8080/pathological?status=200')"),
+            text(
+                "select net.http_get('http://localhost:8080/pathological?status=200')"
+            ),
         )
         time.sleep(hold_seconds)
         assert_can_lock(holder, "net.http_request_queue")
