@@ -142,24 +142,25 @@ def restart_and_wait(conn):
 def restarting_over_and_over():
     """Another session calls net.worker_restart() more often than a worker can come back"""
     stop = threading.Event()
+    sent = threading.Event()
 
     def restart_until_stopped():
-        sent = 0
         with psycopg.connect("dbname=postgres", autocommit=True) as conn:
             while not stop.is_set():
                 conn.execute("select net.worker_restart()")
-                sent += 1
+                sent.set()
                 stop.wait(0.2)
-        return sent
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         restarts = pool.submit(restart_until_stopped)
         try:
+            # the storm has to run before the body does
+            assert sent.wait(10), restarts.exception(timeout=0)
             yield
         finally:
             stop.set()
         # raises what the thread raised
-        assert restarts.result() > 1
+        restarts.result()
 
 
 def test_wait_until_running_waits_for_the_restart(sess):
