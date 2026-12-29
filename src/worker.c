@@ -304,11 +304,16 @@ static void net_before_shmem_exit(__attribute__((unused)) int   code,
     // loses against a concurrent reset by net.worker_restart()
     pg_atomic_compare_exchange_u32(&my_slot->connect_failures, &failures, failures + 1);
 
-  // the next process is the restart, a flag left set would make it skip its wait
-  if (connecting) take_restart();
+  bool restarting = false;
+  if (connecting) {
+    // before the flag is taken: this process did not apply it, so it must not count as served
+    publish_state(WS_UNAVAILABLE);
+    // the next process is the restart, a flag left set would make it skip its wait
+    restarting = take_restart();
+  }
 
   // also when terminated while it waits to connect again
-  publish_state(connecting || failures > 0 ? WS_UNAVAILABLE : WS_EXITED);
+  publish_state(!restarting && (connecting || failures > 0) ? WS_UNAVAILABLE : WS_EXITED);
 }
 
 static void net_on_exit(__attribute__((unused)) int code, __attribute__((unused)) Datum arg) {
@@ -464,8 +469,8 @@ static void claim_slot(int slot_index, int ndatabases) {
   my_slot = slot;
 
   if (surplus) {
-    take_restart();
-    publish_state(WS_UNAVAILABLE); // it has nothing to serve, so the restart is done
+    publish_state(WS_UNAVAILABLE); // it has nothing to serve, so earlier restarts are done
+    take_restart();                // the next process applies this one
     proc_exit(EXIT_FAILURE);
   }
 }

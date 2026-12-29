@@ -257,6 +257,48 @@ def test_wait_until_running_returns_while_restarts_keep_coming_after_the_list_sh
             autocommit_sess.execute(text("select net.wait_until_running()"))
 
 
+@pytest.fixture
+def renamed_database(missing_database, autocommit_sess):
+    name = f"{missing_database}_renamed"
+
+    yield name
+
+    autocommit_sess.execute(text(f"drop database if exists {name} with (force)"))
+
+
+def test_wait_until_running_waits_for_a_restart_requested_while_connecting(
+    autocommit_sess, missing_database, renamed_database
+):
+    """A rename holds up the connect, which then fails without having applied the restart"""
+    autocommit_sess.execute(text(f"create database {missing_database}"))
+
+    with psycopg.connect("dbname=postgres") as renaming:
+        renaming.execute(
+            f"alter database {missing_database} rename to {renamed_database}"
+        )
+        restart(autocommit_sess)
+        wait_until(
+            lambda: autocommit_sess.execute(
+                text(
+                    "select count(*) from pg_locks where not granted "
+                    "and classid = 'pg_database'::regclass"
+                )
+            ).scalar_one(),
+            lambda count: count > 0,
+            description="a worker that waits to connect",
+        )
+        autocommit_sess.execute(
+            text(f"alter system set pg_net.database_name to '{renamed_database}'")
+        )
+        restart(autocommit_sess)
+
+    autocommit_sess.execute(text("set statement_timeout = '90s'"))
+    autocommit_sess.execute(text("select net.wait_until_running()"))
+
+    with psycopg.connect("dbname=postgres") as conn:
+        assert connected_pid(conn, renamed_database) is not None
+
+
 def test_wait_until_running_waits_for_the_retry_of_a_restart(
     autocommit_sess, missing_database
 ):
