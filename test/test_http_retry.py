@@ -15,6 +15,8 @@ late_port = 8092
 seen = {}
 # the `Idempotency-Key` header each `key` arrived with, one entry per attempt
 idempotency_keys = {}
+# every `Idempotency-Key` header of the latest attempt of each `key`
+idempotency_headers = {}
 # the `User-Agent` header each `key` arrived with, one entry per attempt
 user_agents = {}
 seen_lock = threading.Lock()
@@ -50,6 +52,7 @@ class FlakyHandler(BaseHTTPRequestHandler):
             idempotency_keys.setdefault(key, []).append(
                 self.headers.get("Idempotency-Key")
             )
+            idempotency_headers[key] = self.headers.get_all("Idempotency-Key")
             user_agents.setdefault(key, []).append(self.headers.get("User-Agent"))
 
         # a negative `fail` never succeeds
@@ -109,6 +112,12 @@ def idempotency_keys_of(key):
     """The Idempotency-Key header of every attempt the server received for `key`"""
     with seen_lock:
         return list(idempotency_keys.get(key, []))
+
+
+def idempotency_headers_of(key):
+    """All the Idempotency-Key headers of the latest attempt for `key`"""
+    with seen_lock:
+        return idempotency_headers.get(key)
 
 
 def retry_row(sess, request_id):
@@ -260,7 +269,7 @@ def test_idempotency_key_replaces_a_header_of_any_case(sess):
     )
 
     assert collect_response_sync(sess, request_id)["status"] == "SUCCESS"
-    assert idempotency_keys_of("idempotent-header") == ["from-the-argument"]
+    assert idempotency_headers_of("idempotent-header") == ["from-the-argument"]
 
 
 def test_no_idempotency_key_is_sent_by_default(sess):
