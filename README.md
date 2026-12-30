@@ -128,7 +128,7 @@ shared_preload_libraries = 'pg_net'
 By default, pg_net is available on the `postgres` database. To use pg_net on other databases, list them on `postgresql.conf`:
 
 ```
-pg_net.database_name = '<dbname>, <other_dbname>';
+pg_net.database_name = '<dbname>, <other_dbname>'
 ```
 
 See [Using pg_net on several databases](#using-pg_net-on-several-databases).
@@ -139,15 +139,15 @@ To activate the extension in PostgreSQL, run the create extension command. The e
 create extension pg_net;
 ```
 
-When upgrading pg_net, the new library is loaded on postgres restart while the `net` schema is only updated by:
+When upgrading pg_net, the new library is loaded on postgres restart while the `net` schema is only updated by running this in every database that has the extension:
 
 ```psql
 alter extension pg_net update;
 ```
 
-On a version before 0.21.0, the worker logs a warning and leaves the requests on the queue until that runs. It starts processing them as soon as the extension is updated.
+On a version before 0.21.0, the worker logs a warning that names the database and leaves the requests on the queue until that runs. It starts processing them as soon as the extension is updated.
 
-On 0.21.0, the worker keeps processing requests and logs no warning, but the update is still needed: until it runs, `net.http_collect_response` can fail.
+On 0.21.0, the worker keeps processing requests and logs no warning, but the update is still needed: until it runs, `net.http_collect_response` can fail, and `net.check_worker_is_up()` only checks that some pg_net worker is running, not that the one of its own database is.
 
 Updating from a version before 0.21.0 drops and recreates `net.http_get`, `net.http_post` and `net.http_delete`:
 
@@ -182,6 +182,7 @@ show pg_net.ttl;
 show pg_net.database_name;
 show pg_net.username;
 show pg_net.max_timeout_ms;
+show pg_net.max_idle_conn_age;
 show pg_net.retry_base_delay_milliseconds;
 show pg_net.retry_max_delay_milliseconds;
 ```
