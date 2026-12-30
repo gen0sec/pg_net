@@ -4,6 +4,7 @@ import contextlib
 import os
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -934,11 +935,9 @@ def test_no_warning_while_a_new_database_waits_for_its_worker(new_database):
     )
 
 
-def test_no_warning_on_a_standby(new_database, tmp_path):
+def test_no_warning_on_a_standby(new_database):
     unlisted = new_database()
     serve("postgres")
-    standby = tmp_path / "standby"
-    subprocess.run(["pg_basebackup", "-D", standby, "-R", "-c", "fast"], check=True)
 
     def pg_ctl(*args):
         subprocess.run(
@@ -947,18 +946,28 @@ def test_no_warning_on_a_standby(new_database, tmp_path):
             stdout=subprocess.DEVNULL,
         )
 
-    options = f"-p 5499 -k {tmp_path} -c listen_addresses= -c logging_collector=off"
-    pg_ctl("start", "-l", tmp_path / "standby.log", "-o", options)
-    try:
-        notices = []
-        with psycopg.connect(
-            host=str(tmp_path), port=5499, dbname=unlisted, autocommit=True
-        ) as conn:
-            conn.add_notice_handler(lambda diag: notices.append(diag.message_primary))
-            assert conn.execute("select pg_is_in_recovery()").fetchone()[0]
-            conn.execute("select net.wake()")
+    # not in tmp_path, which can be inside the data directory that is copied
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        standby = Path(directory) / "standby"
+        subprocess.run(
+            ["pg_basebackup", "-D", standby, "-R", "-c", "fast", "--no-sync"],
+            check=True,
+        )
+        options = f"-p 5499 -k {directory} -c listen_addresses= -c fsync=off"
+        options += " -c logging_collector=off"
+        pg_ctl("start", "-l", Path(directory) / "standby.log", "-o", options)
+        try:
+            notices = []
+            with psycopg.connect(
+                host=directory, port=5499, dbname=unlisted, autocommit=True
+            ) as conn:
+                conn.add_notice_handler(
+                    lambda diag: notices.append(diag.message_primary)
+                )
+                assert conn.execute("select pg_is_in_recovery()").fetchone()[0]
+                conn.execute("select net.wake()")
 
-        # no worker runs there, so no list is known
-        assert notices == []
-    finally:
-        pg_ctl("stop", "-m", "immediate")
+            # no worker runs there, so no list is known
+            assert notices == []
+        finally:
+            pg_ctl("stop", "-m", "immediate")
