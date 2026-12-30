@@ -622,8 +622,9 @@ static ExtensionLock lock_extension(Oid ext_table_oids[static total_extension_ta
    */
   if (!OidIsValid(queue_oid) || !OidIsValid(resp_oid)) {
     ereport(WARNING,
-            errmsg("schema \"net\" exists but the pg_net extension tables are missing, skipping "
-                   "request processing"),
+            errmsg("schema \"net\" exists in database \"%s\" but the pg_net extension tables are "
+                   "missing, skipping request processing",
+                   get_database_name(MyDatabaseId)),
             errhint("The schema \"net\" might be used by another extension or be left over from a "
                     "partially dropped pg_net installation."));
     return EXTENSION_NOT_LOADED;
@@ -766,7 +767,9 @@ void pg_net_worker(Datum main_arg) {
 
       if (extension_outdated) { // keep the requests queued until the extension is updated
         if (!warned_on_outdated) {
-          ereport(WARNING, errmsg("the pg_net extension is older than its loaded library"),
+          ereport(WARNING,
+                  errmsg("the pg_net extension in database \"%s\" is older than its loaded library",
+                         get_database_name(MyDatabaseId)),
                   errdetail("requests are left on the queue until the extension is updated"),
                   errhint("run \"alter extension pg_net update\" to update it to " EXTVERSION "."));
           warned_on_outdated = true;

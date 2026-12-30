@@ -355,6 +355,49 @@ def test_retries_work_in_both_databases(new_database, flaky_url):
         assert request_count(key) == 3
 
 
+def wait_for_log(message):
+    wait_until(
+        server_log_text,
+        lambda log: message in log,
+        description=f"the server log to contain {message!r}",
+    )
+
+
+def test_retry_is_logged_with_its_database(new_database, flaky_url):
+    other = new_database()
+    serve("postgres", other)
+
+    request_id = request(
+        other, f"{flaky_url}?key={unique('logged')}&fail=1", max_retries=1
+    )
+
+    wait_for_log(f'pg_net retrying request {request_id} of database "{other}" in ')
+
+
+def test_outdated_extension_is_logged_with_its_database(new_database):
+    old = new_database()
+    query("drop extension pg_net cascade", dbname=old)
+    query("create extension pg_net version '0.20.6'", dbname=old)
+
+    serve("postgres", old)
+
+    wait_for_log(
+        f'the pg_net extension in database "{old}" is older than its loaded library'
+    )
+
+
+def test_missing_tables_are_logged_with_their_database(new_database):
+    other = new_database()
+    query("drop extension pg_net cascade", dbname=other)
+    query("create schema net", dbname=other)
+
+    serve("postgres", other)
+
+    wait_for_log(
+        f'schema "net" exists in database "{other}" but the pg_net extension tables are missing'
+    )
+
+
 def test_stalled_database_does_not_delay_the_other(new_database):
     other = new_database()
     serve_idle("postgres", other)

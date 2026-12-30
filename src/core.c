@@ -571,9 +571,10 @@ void complete_request(CurlHandle *handle, CURLcode curl_return_code, RetryPolicy
     return;
   }
 
-  ereport(LOG, errmsg("pg_net retrying request " INT64_FORMAT " in " INT64_FORMAT
+  ereport(LOG, errmsg("pg_net retrying request " INT64_FORMAT " of database \"%s\" in " INT64_FORMAT
                       " ms, attempt %d of %d failed",
-                      handle->id, delay_milliseconds, handle->attempts, handle->max_retries + 1));
+                      handle->id, get_database_name(MyDatabaseId), delay_milliseconds,
+                      handle->attempts, handle->max_retries + 1));
 
   requeue_request(handle, delay_milliseconds);
 }
