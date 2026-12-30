@@ -582,8 +582,11 @@ def stale_postmaster(tmp_path):
         assert restart_server(LD_PRELOAD=str(library))
         yield
     finally:
+        # first, the server may be down
+        preloaded = restart_server()
         execute("alter system reset autovacuum")
-        assert not restart_server()
+        execute("select pg_reload_conf()")
+        assert not preloaded
         execute("drop extension if exists pg_net cascade")
 
 
@@ -601,8 +604,8 @@ def test_a_missed_worker_exit_does_not_delay_the_restart(stale_postmaster):
 
         for _ in range(2):
             conn.execute("select net.worker_restart()")
-            # let the old worker exit and its restart delay pass
-            time.sleep(1.5)
+            # let the old worker exit and its restart delay pass, only one wake up follows
+            time.sleep(3)
             request = conn.execute(
                 "select net.http_get('http://localhost:8080/pathological?status=200')"
             ).fetchone()[0]
