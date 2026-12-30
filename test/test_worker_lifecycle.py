@@ -576,10 +576,17 @@ def stale_postmaster(tmp_path):
         pid = (data_directory / "postmaster.pid").read_text().split()[0]
         return str(library) in Path(f"/proc/{pid}/maps").read_text()
 
+    # a server built with ASan does not start with another library loaded before the runtime
+    asan_options = [os.environ.get("ASAN_OPTIONS"), "verify_asan_link_order=0"]
+    preload = {
+        "LD_PRELOAD": str(library),
+        "ASAN_OPTIONS": ":".join(filter(None, asan_options)),
+    }
+
     # its launcher would wake the postmaster
     execute("alter system set autovacuum = off")
     try:
-        assert restart_server(LD_PRELOAD=str(library))
+        assert restart_server(**preload)
         yield
     finally:
         # first, the server may be down
