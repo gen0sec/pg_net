@@ -42,6 +42,12 @@ typedef struct {
   slock_t           mutex; // for claiming slots and database names
   ConditionVariable cv;    // required to publish the state of the workers to other backends
   WorkerSlot        slots[NET_MAX_DATABASES];
+
+  // the list the first worker last read, under mutex
+  bool   list_read;
+  uint32 list_restarts; // the restarts it was read after
+  int    nlisted;
+  char   listed[NET_MAX_DATABASES][NAMEDATALEN];
 } NetShared;
 
 // A row coming from the http_request_queue

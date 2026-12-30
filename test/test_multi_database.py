@@ -1,8 +1,11 @@
 """pg_net.database_name lists several databases, each one gets its own worker"""
 
+import contextlib
 import os
 import signal
 import subprocess
+import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -623,3 +626,348 @@ def test_duplicate_worker_of_a_slot_exits(new_database, tmp_path):
         assert sorted(worker_databases()) == sorted(["postgres", other])
     finally:
         query("drop function start_pg_net_worker(int)")
+
+
+NO_WORKER_HINT = (
+    "The database must be listed in pg_net.database_name. "
+    "net.worker_restart() applies a changed list."
+)
+
+
+def no_worker_warning(database):
+    message = (
+        f'database "{database}" has no pg_net worker, queued requests are not sent'
+    )
+    return ("WARNING", message, NO_WORKER_HINT)
+
+
+@contextlib.contextmanager
+def session(database, user=None):
+    """A connection that stays open and records the notices it receives"""
+    notices = []
+    with psycopg.connect(dbname=database, user=user, autocommit=True) as conn:
+        # the driver frees a diagnostic when its handler returns
+        conn.add_notice_handler(
+            lambda diag: notices.append(
+                (
+                    diag.severity_nonlocalized,
+                    diag.message_primary,
+                    diag.message_hint,
+                )
+            )
+        )
+        yield conn, notices
+
+
+def wake_notices(database):
+    with session(database) as (conn, notices):
+        conn.execute("select net.wake()")
+        return notices
+
+
+def queue_request(conn):
+    return conn.execute("select net.http_get(%s)", (OK_URL,)).fetchone()[0]
+
+
+def test_request_in_an_unlisted_database_warns_once(new_database):
+    unlisted = new_database()
+    serve("postgres")
+
+    with session(unlisted) as (conn, notices):
+        with conn.transaction():
+            queue_request(conn)
+            queue_request(conn)
+        queue_request(conn)
+        conn.execute("select net.wake()")
+
+        assert notices == [no_worker_warning(unlisted)]
+
+    assert queue_length(unlisted) == 3
+    assert wake_notices(unlisted) == [no_worker_warning(unlisted)]
+
+
+def test_ordinary_role_is_warned_about_its_own_database_only(new_database):
+    unlisted = new_database()
+    serve("postgres")
+    role = unique("ordinary")
+    query(f'create role "{role}" login')
+
+    try:
+        with session(unlisted, user=role) as (conn, notices):
+            queue_request(conn)
+            assert notices == [no_worker_warning(unlisted)]
+    finally:
+        query(f'drop role "{role}"')
+
+
+def test_requests_in_served_databases_do_not_warn(new_database):
+    other = new_database()
+    serve("postgres", other)
+
+    for database in ("postgres", other):
+        with session(database) as (conn, notices):
+            queue_request(conn)
+            assert notices == []
+
+
+def test_session_is_warned_once_when_its_database_leaves_the_list(new_database):
+    other = new_database()
+    serve("postgres", other)
+
+    with session(other) as (conn, notices):
+        queue_request(conn)
+        assert notices == []
+
+        serve("postgres")
+        queue_request(conn)
+        assert notices == [no_worker_warning(other)]
+
+        serve("postgres", other)
+        queue_request(conn)
+        serve("postgres")
+        queue_request(conn)
+        assert notices == [no_worker_warning(other)]
+
+
+def test_every_database_is_warned_when_the_list_is_empty(new_database):
+    set_list("")
+    restart_workers(processes=1)
+
+    wait_until(
+        lambda: wake_notices("postgres"),
+        lambda notices: notices == [no_worker_warning("postgres")],
+        description="a warning with an empty list",
+    )
+
+
+def test_warning_follows_the_list_the_workers_read(new_database):
+    kept, added = new_database(), new_database()
+    serve("postgres", kept)
+
+    set_list(f"postgres, {added}")
+    query("select pg_reload_conf()")
+
+    assert wake_notices(kept) == []
+    assert wake_notices(added) == [no_worker_warning(added)]
+
+
+def test_no_warning_while_a_removed_database_keeps_its_worker(new_database):
+    removed = new_database()
+    serve("postgres", removed)
+    old = dict(workers())["postgres"]
+
+    # only the worker of the first database restarts and reads the shorter list
+    set_list("postgres")
+    query("select pg_reload_conf()")
+    query("select pg_terminate_backend(%s)", (old,), dbname=removed)
+    wait_until(
+        lambda: dict(workers()),
+        lambda state: state.get("postgres") not in (None, old) and removed in state,
+        timeout=90,
+        description="a new worker for the first database",
+    )
+
+    assert wake_notices(removed) == []
+
+
+def test_no_warning_while_the_workers_cannot_connect(new_database):
+    unlisted = new_database()
+    serve("postgres")
+    before = failed_worker_exits()
+
+    def listed_and_unlisted_notices():
+        assert wake_notices("postgres") == []
+        return wake_notices(unlisted)
+
+    query(f"alter system set pg_net.username to '{unique('no_such_role')}'")
+    try:
+        query("select net.worker_restart()")
+        # the waits before the attempts grow, so this covers the longer ones too
+        wait_until(
+            lambda: (listed_and_unlisted_notices(), failed_worker_exits()),
+            lambda state: state[1] >= before + 4,
+            timeout=90,
+            description="four failed connects",
+        )
+        assert listed_and_unlisted_notices() == [no_worker_warning(unlisted)]
+    finally:
+        query("alter system reset pg_net.username")
+        restart_workers("postgres")
+
+
+def test_no_warning_before_a_restart_has_applied_a_new_list(new_database):
+    added = new_database()
+    serve_idle("postgres")
+    slow = request("postgres", url=f"{OK_URL}&delay=4")
+    time.sleep(1)
+
+    set_list(f"postgres, {added}")
+    query("select net.worker_restart()")
+
+    # busy, then restarting: the new list is not read until the next worker starts
+    def added_database_workers():
+        assert wake_notices(added) == []
+        return worker_databases()
+
+    wait_until(
+        added_database_workers,
+        lambda databases: sorted(databases) == sorted(["postgres", added]),
+        timeout=90,
+        description="a worker for the added database",
+    )
+    wait_for_response("postgres", slow)
+
+
+def test_no_warning_while_the_workers_restart_and_wait_for_each_other(new_database):
+    other = new_database()
+    serve_idle("postgres", other)
+    old = frozenset(worker_pids())
+    slow = request("postgres", url=f"{OK_URL}&delay=4")
+    time.sleep(1)
+
+    set_list(f"{other}, postgres")
+    query("select net.worker_restart()")
+
+    def reordered_workers():
+        assert wake_notices("postgres") == []
+        assert wake_notices(other) == []
+        return worker_databases(), worker_pids()
+
+    wait_until(
+        reordered_workers,
+        lambda state: (
+            sorted(state[0]) == sorted([other, "postgres"]) and not state[1] & old
+        ),
+        timeout=90,
+        description="the workers of the reordered list",
+    )
+    wait_for_response("postgres", slow)
+
+
+def test_no_warning_when_a_restart_is_asked_for_before_the_list_is_published(
+    new_database,
+):
+    added = new_database()
+    serve_idle("postgres")
+    set_list(f"postgres, {added}")  # written, the postmaster has not read it yet
+    old = dict(workers())["postgres"]
+
+    # an open connection: nothing else may start while the new worker is looked for
+    with psycopg.connect(dbname="postgres", autocommit=True) as conn:
+        postmaster = (data_directory() / "postmaster.pid").read_text().split()[0]
+        children = Path(f"/proc/{postmaster}/task/{postmaster}/children")
+        before = set(children.read_text().split())
+        conn.execute("select pg_terminate_backend(%s)", (old,))
+
+        deadline = time.monotonic() + 30
+        forked = set()
+        while not forked and time.monotonic() < deadline:
+            forked = set(children.read_text().split()) - before
+        assert forked, "no new worker"
+
+        # hold the worker with the old list until the restart has been asked for
+        pid = int(forked.pop())
+        os.kill(pid, signal.SIGSTOP)
+        resume = threading.Timer(10, os.kill, (pid, signal.SIGCONT))
+        resume.start()
+        try:
+            conn.execute("select net.worker_restart()")
+        finally:
+            resume.cancel()
+            os.kill(pid, signal.SIGCONT)
+
+    def added_database_workers():
+        assert wake_notices(added) == []
+        return worker_databases()
+
+    wait_until(
+        added_database_workers,
+        lambda databases: sorted(databases) == sorted(["postgres", added]),
+        timeout=90,
+        description="a worker for the added database",
+    )
+
+
+def test_no_warning_while_a_terminated_worker_finishes_its_batch(new_database):
+    added = new_database()
+    serve_idle("postgres")
+    slow = request("postgres", url=f"{OK_URL}&delay=4")
+    time.sleep(1)
+
+    set_list(f"postgres, {added}")
+    query("select pg_reload_conf()")
+    old = dict(workers())["postgres"]
+    query("select pg_terminate_backend(%s)", (old,))
+
+    # the worker is on its way out, its successor will read the new list
+    assert wake_notices(added) == []
+    assert dict(workers())["postgres"] == old
+    wait_for_response("postgres", slow)
+
+
+def test_no_warning_while_a_new_database_waits_for_its_worker(new_database):
+    left, added = new_database(), new_database()
+    serve("postgres", left)
+
+    # only the second worker restarts, so the first one keeps its list
+    set_list(f"postgres, {added}")
+    query("select pg_reload_conf()")
+    query("select pg_terminate_backend(%s)", (dict(workers())[left],))
+    wait_until(
+        worker_databases,
+        lambda databases: added in databases,
+        timeout=90,
+        description="a worker for the added database",
+    )
+
+    old = dict(workers())[added]
+    query("select pg_terminate_backend(%s, 5000)", (old,))
+
+    def added_database_worker():
+        assert wake_notices(added) == []
+        return dict(workers()).get(added)
+
+    wait_until(
+        added_database_worker,
+        lambda pid: pid not in (None, old),
+        timeout=90,
+        description="a new worker for the added database",
+    )
+
+
+def test_no_warning_on_a_standby(new_database):
+    unlisted = new_database()
+    serve("postgres")
+
+    def pg_ctl(*args):
+        subprocess.run(
+            ["pg_ctl", *args, "-w", "-D", standby],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+    # not in tmp_path, which can be inside the data directory that is copied
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        standby = Path(directory) / "standby"
+        subprocess.run(
+            ["pg_basebackup", "-D", standby, "-R", "-c", "fast", "--no-sync"],
+            check=True,
+        )
+        options = f"-p 5499 -k {directory} -c listen_addresses= -c fsync=off"
+        options += " -c logging_collector=off"
+        pg_ctl("start", "-l", Path(directory) / "standby.log", "-o", options)
+        try:
+            notices = []
+            with psycopg.connect(
+                host=directory, port=5499, dbname=unlisted, autocommit=True
+            ) as conn:
+                conn.add_notice_handler(
+                    lambda diag: notices.append(diag.message_primary)
+                )
+                assert conn.execute("select pg_is_in_recovery()").fetchone()[0]
+                conn.execute("select net.wake()")
+
+            # no worker runs there, so no list is known
+            assert notices == []
+        finally:
+            pg_ctl("stop", "-m", "immediate")
