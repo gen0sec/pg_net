@@ -3,6 +3,9 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
 
+PSYCOPG_CONNSTR = "postgresql+psycopg:///postgres"
+
+
 def http_request(sess, query):
     """
     Execute query and commit to wake up the background worker.
@@ -30,6 +33,36 @@ def http_requests(sess, query):
     return request_id
 
 
+def pg_http_request(conn, query, params=None):
+    """
+    psycopg version of http_request: run a query returning one request id and
+    commit so the background worker wakes up.
+    """
+    request_id = conn.execute(query, params).fetchone()[0]
+    conn.commit()
+    return request_id
+
+
+def pg_collect_response(conn, request_id):
+    """
+    psycopg version of collect_response_sync: wait for the request to complete
+    and return its response as a dict.
+    """
+    row = conn.execute(
+        """
+        select
+            status,
+            message,
+            (response).status_code,
+            (response).headers,
+            (response).body
+        from net._http_collect_response(%s, async := false);
+    """,
+        (request_id,),
+    ).fetchone()
+    return dict(zip(("status", "message", "status_code", "headers", "body"), row))
+
+
 def collect_response_sync(sess, request_id):
     """
     Wait for request with request_id to complete and return its response.
@@ -39,9 +72,10 @@ def collect_response_sync(sess, request_id):
     row, so callers get a name-addressable mapping (e.g. result["body"])
     instead of indexing into a stringified nested tuple.
     """
-    return sess.execute(
-        text(
-            """
+    return (
+        sess.execute(
+            text(
+                """
         select
             status,
             message,
@@ -50,9 +84,12 @@ def collect_response_sync(sess, request_id):
             (response).body
         from net._http_collect_response(:request_id, async:=false);
     """
-        ),
-        {"request_id": request_id},
-    ).mappings().fetchone()
+            ),
+            {"request_id": request_id},
+        )
+        .mappings()
+        .fetchone()
+    )
 
 
 def is_worker_up(autocommit_sess):
@@ -60,7 +97,7 @@ def is_worker_up(autocommit_sess):
     Returns a function that checks whether worker is up or not
 
     The returned function captures autocommit_sess argument and
-    uses it to track worker status. 
+    uses it to track worker status.
     """
 
     def fetch():
@@ -68,6 +105,7 @@ def is_worker_up(autocommit_sess):
             text("select is_worker_up();")
         ).fetchone()
         return worker_is_up
+
     return fetch
 
 
@@ -76,14 +114,17 @@ def get_queue_length(autocommit_sess):
     Returns a function that returns the queue length
 
     The returned function captures autocommit_sess argument and
-    uses it to track queue length. 
+    uses it to track queue length.
     """
 
     def fetch():
-        (queue_length,) = autocommit_sess.execute(text("""
+        (queue_length,) = autocommit_sess.execute(
+            text("""
             select count(*) from net.http_request_queue;
-        """)).fetchone()
+        """)
+        ).fetchone()
         return queue_length
+
     return fetch
 
 
@@ -92,14 +133,17 @@ def get_response_count(autocommit_sess):
     Returns a function that returns the number of rows in net._http_response table
 
     The returned function captures autocommit_sess argument and
-    uses it to run the sql query. 
+    uses it to run the sql query.
     """
 
     def fetch():
-        (response_count,) = autocommit_sess.execute(text("""
+        (response_count,) = autocommit_sess.execute(
+            text("""
             select count(*) from net._http_response;
-        """)).fetchone()
+        """)
+        ).fetchone()
         return response_count
+
     return fetch
 
 
@@ -108,14 +152,17 @@ def get_worker_state(autocommit_sess):
     Returns a function that returns the background worker state
 
     The returned function captures autocommit_sess argument and
-    uses it to run the sql query. 
+    uses it to run the sql query.
     """
 
     def fetch():
-        (state,) = autocommit_sess.execute(text("""
+        # there's no row while the worker is restarting
+        return autocommit_sess.execute(
+            text("""
             select state from pg_stat_activity where backend_type ilike '%pg_net%';
-        """)).fetchone()
-        return state
+        """)
+        ).scalar()
+
     return fetch
 
 
@@ -124,14 +171,17 @@ def is_extension_installed(autocommit_sess):
     Returns a function that returns whether pg_net is installed or not
 
     The returned function captures autocommit_sess argument and
-    uses it to run the sql query. 
+    uses it to run the sql query.
     """
 
     def fetch():
-        (extension_installed,) = autocommit_sess.execute(text("""
+        (extension_installed,) = autocommit_sess.execute(
+            text("""
             select count(*) = 1 from pg_extension where extname = 'pg_net';
-        """)).fetchone()
+        """)
+        ).fetchone()
         return extension_installed
+
     return fetch
 
 
@@ -142,13 +192,13 @@ def try_connect(engine, tmp_sess):
 
     def fetch():
         try:
-            engine = create_engine("postgresql:///postgres")
-            ac_engine = engine.execution_options(
-                isolation_level="AUTOCOMMIT")
+            engine = create_engine(PSYCOPG_CONNSTR)
+            ac_engine = engine.execution_options(isolation_level="AUTOCOMMIT")
             tmp_sess = Session(ac_engine)
             return tmp_sess.execute(text("select 1")).fetchone()
         except Exception:
             return None
+
     return fetch
 
 
@@ -204,7 +254,7 @@ def wait_for_queue_drain(autocommit_sess):
     wait_until(
         get_queue_length(autocommit_sess),
         lambda queue_length: queue_length == 0,
-        description="queue to drain"
+        description="queue to drain",
     )
 
 
@@ -218,7 +268,7 @@ def wait_for_response_count(autocommit_sess, expected_count):
     wait_until(
         get_response_count(autocommit_sess),
         lambda response_count: response_count == expected_count,
-        description="all responses to arrive"
+        description="all responses to arrive",
     )
 
 
@@ -232,7 +282,7 @@ def wait_for_any_response(autocommit_sess):
     wait_until(
         get_response_count(autocommit_sess),
         lambda response_count: response_count > 0,
-        description="any response to arrive"
+        description="any response to arrive",
     )
 
 
@@ -246,7 +296,7 @@ def wait_for_extension_drop(autocommit_sess):
     wait_until(
         is_extension_installed(autocommit_sess),
         lambda extension_installed: not extension_installed,
-        description="extension to be dropped"
+        description="extension to be dropped",
     )
 
 
@@ -260,11 +310,13 @@ def wait_for_postgres_ready(engine, tmp_sess):
     wait_until(
         try_connect(engine, tmp_sess),
         lambda result: result is not None,
-        description="postgres to become ready"
+        description="postgres to become ready",
     )
 
 
-def wait_until(fetch, predicate, timeout=10, sleep_interval=0.1, description="condition"):
+def wait_until(
+    fetch, predicate, timeout=10, sleep_interval=0.1, description="condition"
+):
     deadline = time.time() + timeout
     result = None
     while time.time() < deadline:
@@ -290,32 +342,18 @@ def restart_worker(sess):
     """
     Restarts the worker and waits for it to come back up
 
-    You'd think that the following implementation should
-    restart the worker and wait for it to come back up:
-
-    sess.execute(text("select net.worker_restart()"))
-    sess.execute(text("select net.wait_until_running()"))
-
-    But it has a race condition in which this function might
-    return before the worker has restarted. This happens because
-    net.worker_restart() returns immediately after setting a flag
-    to indicate to the core worker loop to restart. Then the
-    net.wait_until_running() function waits for the worker state to
-    become WS_RUNNING. But it can read the state from either the worker
-    before the restart or after. In the first case it returns before
-    the worker has restarted properly, and in the second case it
-    behaves correctly.
-
-    Instead we compare the pids of the workers before and after the
-    restart which guarantees that the worker has restarted. After the
-    restart we still run net.wait_until_running() for it to be
-    intialized properly.
+    net.wait_until_running() waits for a restart requested before it, but it
+    also returns while the worker cannot connect. Comparing the pids before and
+    after shows that a new worker has replaced the old one.
+    net.wait_until_running() then waits for it to be initialized.
     """
 
     def fetch_worker_pid():
-        return sess.execute(text("""
+        return sess.execute(
+            text("""
             select pid from pg_stat_activity where backend_type ilike '%pg_net%';
-        """)).scalar()
+        """)
+        ).scalar()
 
     old_pid = fetch_worker_pid()
     sess.execute(text("select net.worker_restart()"))

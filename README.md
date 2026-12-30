@@ -1,9 +1,9 @@
 # PG_NET
 *A PostgreSQL extension that enables asynchronous (non-blocking) HTTP/HTTPS requests with SQL*.
 
-Requires libcurl >= 7.83. Compatible with PostgreSQL > = 12.
+Requires libcurl >= 7.83. Compatible with PostgreSQL > = 14.
 
-![PostgreSQL version](https://img.shields.io/badge/postgresql-12+-blue.svg)
+![PostgreSQL version](https://img.shields.io/badge/postgresql-14+-blue.svg)
 [![License](https://img.shields.io/pypi/l/markdown-subtemplate.svg)](https://github.com/supabase/pg_net/blob/master/LICENSE)
 [![Coverage Status](https://coveralls.io/repos/github/supabase/pg_net/badge.svg)](https://coveralls.io/github/supabase/pg_net)
 [![Tests](https://github.com/supabase/pg_net/actions/workflows/main.yml/badge.svg)](https://github.com/supabase/pg_net/actions)
@@ -15,6 +15,7 @@ Requires libcurl >= 7.83. Compatible with PostgreSQL > = 12.
 - [Technical Explanation](#technical-explanation)
 - [Installation](#installation)
 - [Configuration](#extension-configuration)
+    - [Several databases](#using-pg_net-on-several-databases)
 - [Requests API](#requests-api)
     - Monitoring requests
     - GET requests
@@ -99,9 +100,11 @@ When any of the three request functions (`http_get`, `http_post`, `http_delete`)
 
 Once a response is received, it gets stored in the `_http_response` table. By monitoring this table, you can keep track of response statuses and messages.
 
+A request whose headers contain a carriage return or line feed is not sent. It gets an `ERROR` response naming the header, since libcurl terminates headers with CRLF and an embedded one would let the header smuggle extra headers or a body into the request.
+
 > [!IMPORTANT]
-> Inserting directly into the `net.http_request_queue` won't cause the worker to process requests, you must use the request functions.
-> We do it this way to avoid polling the `net.http_request_queue` table, which would pollute `pg_stat_statements` and cause unnecesssary activity from the worker.
+> Inserting directly into `net.http_request_queue` won't wake the worker, you must use the request functions. Rows inserted directly are only processed the next time the worker wakes up.
+> We do it this way to avoid polling the `net.http_request_queue` table, which would pollute `pg_stat_statements` and cause unnecessary activity from the worker.
 
 The extension employs C's [libcurl](https://curl.se/libcurl/c/) library within a PostgreSQL [background worker](https://www.postgresql.org/docs/current/bgworker.html) to manage HTTP requests.
 This background worker sleeps until it receives a signal from the request functions, which awakes it and prompts it to read the `net.http_request_queue` table and execute the requests on it.
@@ -122,13 +125,13 @@ To make the extension available to the database add on `postgresql.conf`:
 shared_preload_libraries = 'pg_net'
 ```
 
-By default, pg_net is available on the `postgres` database. To use pg_net on a different database, you can add the following on `postgresql.conf`:
+By default, pg_net is available on the `postgres` database. To use pg_net on other databases, list them on `postgresql.conf`:
 
 ```
-pg_net.database_name = '<dbname>';
+pg_net.database_name = '<dbname>, <other_dbname>'
 ```
 
-Using pg_net on multiple databases in a cluster is not yet supported.
+See [Using pg_net on several databases](#using-pg_net-on-several-databases).
 
 To activate the extension in PostgreSQL, run the create extension command. The extension creates its own schema named `net` to avoid naming conflicts.
 
@@ -136,13 +139,44 @@ To activate the extension in PostgreSQL, run the create extension command. The e
 create extension pg_net;
 ```
 
-When upgrading pg_net, the new library is loaded on postgres restart while the `net` schema is only updated by:
+When upgrading pg_net, the new library is loaded on postgres restart while the `net` schema is only updated by running this in every database that has the extension:
 
 ```psql
 alter extension pg_net update;
 ```
 
-Until that runs, the worker logs a warning and leaves the requests on the queue, it starts processing them as soon as the extension is updated.
+On a version before 0.21.0, the worker of a listed database logs a warning that names the database, and leaves the requests on the queue until that runs. It starts processing them as soon as the extension is updated.
+
+On 0.21.0, the worker keeps processing requests and logs no warning, but the update is still needed: until it runs, `net.http_collect_response` can fail.
+
+On any version before 0.22.0, `net.check_worker_is_up()` only checks that some pg_net worker is running, not that the one of its own database is.
+
+Updating from a version before 0.21.0 drops and recreates `net.http_get`, `net.http_post` and `net.http_delete`:
+
+- Custom grants and revokes on them are lost, as are `ALTER FUNCTION` settings. They must be applied again. `PUBLIC` can execute the new functions, even where that was revoked before, unless `ALTER DEFAULT PRIVILEGES` says otherwise.
+- Any object that depends on one of them makes the update fail, such as a view, a materialized view, a column default or a `BEGIN ATOMIC` function. Drop it first and create it again afterwards.
+
+Updating to 0.22.0 also resets the `ALTER FUNCTION` settings of `net.http_get`, `net.http_post`, `net.http_delete`, `net.http_collect_response`, `net.check_worker_is_up` and of the internal functions `net._http_collect_response`, `net._await_response` and `net._with_idempotency_key`. An update from 0.21.0 keeps the grants on them.
+
+The update locks both `net` tables. It can report a deadlock when another transaction reads `net._http_response` and then makes a request. Nothing is changed in that case, run it again.
+
+Since 0.22.0, only the owner of `net.http_request_queue` and `net._http_response`, and roles with an explicit grant, can create triggers on these tables. A trigger on them runs with the rights of the background worker, or of whoever makes a request.
+
+This applies to each database once `alter extension pg_net update;` has run in it.
+
+The update therefore disables every trigger on these two tables, also those of an administrator, and prints a warning for each one. Review the function, the condition and the arguments of a trigger before you enable it again:
+
+```sql
+-- the disabled triggers
+select tgrelid::regclass, pg_get_triggerdef(oid) from pg_trigger
+where tgrelid in ('net.http_request_queue'::regclass, 'net._http_response'::regclass) and tgenabled = 'D';
+
+alter table net._http_response enable trigger <trigger_name>;
+```
+
+From 0.22.0, `pg_net.database_name` is a list. A database name that contains a space or a comma, or that starts with a double quote, must be double-quoted. Without the quotes, a comma separates two names. A space inside an unquoted name, or an unmatched quote, makes the value invalid: at server start `postgres` is used instead, and the server log shows a warning.
+
+An older pg_net library reads a list as one database name and cannot connect. Set a single name before you downgrade.
 
 ---
 
@@ -151,11 +185,13 @@ Until that runs, the worker logs a warning and leaves the requests on the queue,
 The extension creates the following configurable variables:
 
 1. **pg_net.batch_size** _(default: 200)_: An integer that limits the max number of rows that the extension will process from _`net.http_request_queue`_ during each read
-2. **pg_net.ttl** _(default: 6 hours)_: An interval that defines the max time a row in the _`net.http_response`_ will live before being deleted. Note that this won't happen exactly after the TTL has passed. The worker will perform this deletion while its processing requests.
-3. **pg_net.database_name** _(default: 'postgres')_: A string that defines which database the extension is applied to
+2. **pg_net.ttl** _(default: 6 hours)_: An interval that defines the max time a row in the _`net.http_response`_ will live before being deleted. Any interval that PostgreSQL accepts can be used (e.g. `'1 minute 10 seconds'`); invalid or negative values are rejected when the setting is changed. Note that the deletion won't happen exactly after the TTL has passed. The worker will perform this deletion while its processing requests.
+3. **pg_net.database_name** _(default: 'postgres')_: A comma-separated list of the databases that pg_net serves. See [Using pg_net on several databases](#using-pg_net-on-several-databases).
 4. **pg_net.username** _(default: NULL)_: A string that defines which user will the background worker be connected with. If not set (`NULL`), it will assume the bootstrap user.
-5. **pg_net.retry_base_delay_milliseconds** _(default: 1000)_: An integer with the delay before the first retry of a failed request. The delay doubles on every attempt.
-6. **pg_net.retry_max_delay_milliseconds** _(default: 60000)_: An integer that caps the delay between retries. It also caps the delay asked for by a `Retry-After` response header.
+5. **pg_net.max_timeout_ms** _(default: 600000)_: An integer that bounds the `timeout_milliseconds` of a request. A request with a timeout outside `1..pg_net.max_timeout_ms` is not sent and gets an `ERROR` response saying so, so every request has a finite lifetime and a single request can't block the others. Only superusers can change it.
+6. **pg_net.max_idle_conn_age** _(default: 118 seconds)_: Time after which pg_net will close an idle connection. It is useful to set this to a value below the origin server or any intermediary proxies or load balancers' idle connection timeout value to avoid a race condition in which pg_net tries to use this connection at the same time as the server closes it. Lowering it should drastically reduce the chances of this race. Requires a configuration reload to take effect.
+7. **pg_net.retry_base_delay_milliseconds** _(default: 1000)_: An integer with the delay before the first retry of a failed request. The delay doubles on every attempt.
+8. **pg_net.retry_max_delay_milliseconds** _(default: 60000)_: An integer that caps the delay between retries. It also caps the delay asked for by a `Retry-After` response header.
 
 All these variables can be viewed with the following commands:
 ```sql
@@ -163,6 +199,8 @@ show pg_net.batch_size;
 show pg_net.ttl;
 show pg_net.database_name;
 show pg_net.username;
+show pg_net.max_timeout_ms;
+show pg_net.max_idle_conn_age;
 show pg_net.retry_base_delay_milliseconds;
 show pg_net.retry_max_delay_milliseconds;
 ```
@@ -170,7 +208,7 @@ show pg_net.retry_max_delay_milliseconds;
 You can change these by editing the `postgresql.conf` file (find it with `SHOW config_file;`) or with `ALTER SYSTEM`:
 
 ```
-alter system set pg_net.ttl to '1 hour'
+alter system set pg_net.ttl to '1 hour';
 alter system set pg_net.batch_size to 500;
 ```
 
@@ -187,6 +225,10 @@ We provide a function that reloads the config with `pg_reload_conf` and restarts
 select net.worker_restart();
 ```
 
+If the worker cannot connect, for example because the database in `pg_net.database_name` or the role in `pg_net.username` does not exist, it retries with growing delays of up to 60 seconds, and the server log shows the reason.
+`net.worker_restart()` makes it retry after about a second.
+`net.wait_until_running()` waits for the restarts requested before it was called, so it can take as long as the requests the worker is running. It also returns while a worker cannot connect, so a return does not mean that requests are being processed.
+
 Note that doing `ALTER SYSTEM` requires SUPERUSER but on PostgreSQL >= 15, you can do:
 
 ```
@@ -195,6 +237,24 @@ grant alter system on parameter pg_net.batch_size to <role>;
 ```
 
 To allow regular users to update `pg_net` settings.
+
+## Using pg_net on several databases
+
+List the databases in `pg_net.database_name`:
+
+```sql
+alter system set pg_net.database_name to 'postgres, app, "My Db"';
+select net.worker_restart();
+```
+
+- Names are separated by commas and are case sensitive. Double-quote a name that contains a space or a comma, or that starts with a double quote. Write a double quote inside a quoted name twice.
+- Up to 32 databases can be listed, each one once. An empty list means no database is served.
+- Run `create extension pg_net;` in every listed database.
+- Each database has its own worker, which uses one slot of `max_worker_processes`. If there is no free slot, the server log shows a warning. Raise `max_worker_processes` and restart the server.
+- All workers connect as `pg_net.username`. The other `pg_net` settings also apply to every database.
+- In a database that is not listed, requests stay on `net.http_request_queue` and are not sent. The first such request of a session raises a warning, and `net.check_worker_is_up()` raises an error there. The warning is also written to the server log.
+- To drop a listed database, use `drop database <dbname> with (force);`, or first remove it from the list and run `net.worker_restart()`. If a request is still running there, the command can fail with `is being accessed by other users`. Run it again when the request has finished.
+- Do not list template databases. A worker stays connected to its database, so the database cannot be renamed or used as a template.
 
 # Requests API
 
@@ -211,7 +271,7 @@ net.http_get(
     -- key/values to be included in request headers
     headers jsonb default '{}'::jsonb,
     -- the maximum number of milliseconds the request may take before being cancelled
-    timeout_milliseconds int default 1000,
+    timeout_milliseconds int default 5000,
     -- how many times a failed request will be retried, zero disables retries
     max_retries int default 0,
     -- value for the `Idempotency-Key` header, so a retry is not taken as a new request
@@ -219,10 +279,6 @@ net.http_get(
 )
     -- request_id reference
     returns bigint
-
-    strict
-    volatile
-    parallel safe
     language plpgsql
 ```
 
@@ -265,6 +321,9 @@ SELECT net.http_get(
 ```
 
 ## POST requests
+
+The `Content-Type` header must be `application/json` or a Kafka REST Proxy JSON media type, `application/vnd.kafka.<variant>+json` (for example `application/vnd.kafka.json.v2+json`), so a request can go straight to a Kafka REST Proxy `/topics/<topic>` endpoint.
+
 ### net.http_post function signature
 
 ```sql
@@ -278,7 +337,7 @@ net.http_post(
     -- key/values to be included in request headers
     headers jsonb default '{"Content-Type": "application/json"}'::jsonb,
     -- the maximum number of milliseconds the request may take before being cancelled
-    timeout_milliseconds int default 1000,
+    timeout_milliseconds int default 5000,
     -- how many times a failed request will be retried, zero disables retries
     max_retries int default 0,
     -- value for the `Idempotency-Key` header, so a retry is not taken as a new request
@@ -286,9 +345,6 @@ net.http_post(
 )
     -- request_id reference
     returns bigint
-
-    volatile
-    parallel safe
     language plpgsql
 ```
 ### Examples:
@@ -357,9 +413,9 @@ net.http_delete(
     -- key/values to be included in request headers
     headers jsonb default '{}'::jsonb,
     -- the maximum number of milliseconds the request may take before being cancelled
-    timeout_milliseconds int default 2000,
-    -- optional body of the request
-    body jsonb default NULL,
+    timeout_milliseconds int default 5000,
+    -- body of the DELETE request
+    body jsonb default null,
     -- how many times a failed request will be retried, zero disables retries
     max_retries int default 0,
     -- value for the `Idempotency-Key` header, so a retry is not taken as a new request
@@ -367,12 +423,7 @@ net.http_delete(
 )
     -- request_id reference
     returns bigint
-
-    strict
-    volatile
-    parallel safe
     language plpgsql
-    security definer
 ```
 
 ### Examples:
@@ -449,6 +500,8 @@ Only failures that can plausibly succeed on another attempt:
 
 - Connection failures, DNS resolution failures, timeouts and other transport errors. Errors that won't change on a retry, like an unsupported URL scheme or a failed certificate verification, are not retried.
 - The `408`, `425`, `429` status codes and any `5xx` status code. Every other status code, `404` included, is considered the final answer.
+
+A request that pg_net refuses to send, because a header contains a line break or its timeout is out of range, gets its `ERROR` response right away and is not retried.
 
 ### Making a retry safe to repeat
 
