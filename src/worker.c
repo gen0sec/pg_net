@@ -13,6 +13,8 @@
 #include "event.h"
 #include "util.h"
 
+#include <storage/pmsignal.h>
+
 #define MIN_LIBCURL_VERSION_NUM                                                                    \
   0x075300 // This is the 7.83.0 version in hex as defined in curl/curlver.h
 #define REQUIRED_LIBCURL_ERR_MSG                                                                   \
@@ -108,6 +110,7 @@ Datum worker_restart(__attribute__((unused)) PG_FUNCTION_ARGS) {
 
     pg_atomic_write_u32(&slot->connect_failures, 0);
     pg_atomic_write_u32(&slot->got_restart, 1);
+    pg_atomic_fetch_add_u32(&slot->restarts, 1);
     if (slot->latch) latches[nlatches++] = slot->latch;
   }
   SpinLockRelease(&net_shared->mutex);
@@ -119,31 +122,59 @@ Datum worker_restart(__attribute__((unused)) PG_FUNCTION_ARGS) {
                           // backward compatibility
 }
 
-// unused, running, or unable to connect until something changes
-static bool is_settled(WorkerSlot *slot) {
+// The restarts a slot had when the caller started to wait
+typedef struct {
+  uint32 requested;
+  uint32 served;
+} RestartSnapshot;
+
+// unused, running, or unable to connect until something changes, with no restart pending
+static bool is_settled(WorkerSlot *slot, RestartSnapshot before) {
   if (!is_active(slot)) return true;
+
+  // restarts that keep coming must not hold back a caller whose own ones are served
+  uint32 served = pg_atomic_read_u32(&slot->restarts_served);
+  if (served != before.served && (int32)(served - before.requested) >= 0) return true;
+
+  if (pg_atomic_read_u32(&slot->got_restart)) return false;
+  pg_read_barrier(); // pairs with take_restart()
 
   uint32 status = pg_atomic_read_u32(&slot->status);
   return status == WS_RUNNING || status == WS_UNAVAILABLE;
 }
 
-static void wait_until_settled(WorkerSlot *slot) {
-  if (is_settled(slot)) // fast return without sleeping, in case condition is fulfilled
+// PostgreSQL 15 and older can miss the exit of a worker and then start its successor only at the
+// next wake up of the postmaster.
+static void nudge_postmaster(void) {
+#if PG_VERSION_NUM < 160000
+  SendPostmasterSignal(PMSIGNAL_BACKGROUND_WORKER_CHANGE);
+#endif
+}
+
+static void wait_until_settled(WorkerSlot *slot, RestartSnapshot before) {
+  if (is_settled(slot, before)) // fast return without sleeping, in case condition is fulfilled
     return;
 
   ConditionVariablePrepareToSleep(&net_shared->cv);
-  while (!is_settled(slot)) {
+  while (!is_settled(slot, before)) {
     // the timeout bounds the cost of a missed broadcast
-    ConditionVariableTimedSleep(&net_shared->cv, 1000, PG_WAIT_EXTENSION);
+    if (ConditionVariableTimedSleep(&net_shared->cv, 1000, PG_WAIT_EXTENSION)) nudge_postmaster();
   }
   ConditionVariableCancelSleep();
 }
 
 PG_FUNCTION_INFO_V1(wait_until_running);
 Datum wait_until_running(__attribute__((unused)) PG_FUNCTION_ARGS) {
+  RestartSnapshot before[NET_MAX_DATABASES];
+
+  for (int i = 0; i < NET_MAX_DATABASES; i++) {
+    before[i].served    = pg_atomic_read_u32(&net_shared->slots[i].restarts_served);
+    before[i].requested = pg_atomic_read_u32(&net_shared->slots[i].restarts);
+  }
+
   // the first worker registers the others before it settles
   for (int i = 0; i < NET_MAX_DATABASES; i++)
-    wait_until_settled(&net_shared->slots[i]);
+    wait_until_settled(&net_shared->slots[i], before[i]);
 
   PG_RETURN_VOID();
 }
@@ -179,6 +210,15 @@ static void wake_at_commit(XactEvent event, __attribute__((unused)) void *arg) {
       WorkerSlot *slot     = find_database_slot();
       uint32      expected = 0;
       bool success = slot && pg_atomic_compare_exchange_u32(&slot->should_wake, &expected, 1);
+
+      if (!slot) { // the worker may be one the postmaster has not restarted
+        static TimestampTz nudged_at = 0;
+        TimestampTz        now       = GetCurrentTimestamp();
+        if (TimestampDifferenceExceeds(nudged_at, now, 1000)) {
+          nudge_postmaster();
+          nudged_at = now;
+        }
+      }
 
       if (success) {
         // only wake the worker on first put, so if many concurrent wakes come we only
@@ -233,8 +273,25 @@ static void handle_sighup(PG_SIGNAL_PARAMS) {
 }
 
 static void publish_state(WorkerStatus s) {
+  if (s == WS_RUNNING || s == WS_UNAVAILABLE)
+    pg_atomic_write_u32(&my_slot->restarts_served, pg_atomic_read_u32(&my_slot->restarts_taken));
   pg_atomic_write_u32(&my_slot->status, (uint32)s);
   ConditionVariableBroadcast(&net_shared->cv);
+}
+
+// The caller must exit if this returns true
+static bool take_restart(void) {
+  if (!pg_atomic_read_u32(&my_slot->got_restart)) return false;
+
+  // a waiter that sees the flag clear must not see this process as running
+  pg_atomic_exchange_u32(&my_slot->status, WS_EXITED);
+
+  SpinLockAcquire(&net_shared->mutex);
+  pg_atomic_exchange_u32(&my_slot->got_restart, 0);
+  pg_atomic_write_u32(&my_slot->restarts_taken, pg_atomic_read_u32(&my_slot->restarts));
+  SpinLockRelease(&net_shared->mutex);
+
+  return true;
 }
 
 // Runs on every exit, a FATAL included, while the process can still broadcast
@@ -247,11 +304,18 @@ static void net_before_shmem_exit(__attribute__((unused)) int   code,
     // loses against a concurrent reset by net.worker_restart()
     pg_atomic_compare_exchange_u32(&my_slot->connect_failures, &failures, failures + 1);
 
-  // the next process is the restart, a flag left set would make it skip its wait
-  if (connecting) pg_atomic_write_u32(&my_slot->got_restart, 0);
+  bool retries_at_once = false;
+  if (connecting) {
+    // before the flag is taken: this process did not apply it, so it must not count as served
+    publish_state(WS_UNAVAILABLE);
+    // the next process is the restart, a flag left set would make it skip its wait
+    bool restarting = take_restart();
+    // it may be a SIGTERM, which keeps the count, so the next process can still back off
+    retries_at_once = restarting && pg_atomic_read_u32(&my_slot->connect_failures) < 2;
+  }
 
   // also when terminated while it waits to connect again
-  publish_state(connecting || failures > 0 ? WS_UNAVAILABLE : WS_EXITED);
+  publish_state(!retries_at_once && (connecting || failures > 0) ? WS_UNAVAILABLE : WS_EXITED);
 }
 
 static void net_on_exit(__attribute__((unused)) int code, __attribute__((unused)) Datum arg) {
@@ -299,7 +363,7 @@ static void wait_while_processing_interrupts(WorkerWait ww, bool *should_restart
     ProcessConfigFile(PGC_SIGHUP);
   }
 
-  if (pg_atomic_exchange_u32(&my_slot->got_restart, 0)) {
+  if (take_restart()) {
     *should_restart = true;
   }
 }
@@ -407,7 +471,8 @@ static void claim_slot(int slot_index, int ndatabases) {
   my_slot = slot;
 
   if (surplus) {
-    pg_atomic_write_u32(&my_slot->got_restart, 0);
+    publish_state(WS_UNAVAILABLE); // it has nothing to serve, so earlier restarts are done
+    take_restart();                // the next process applies this one
     proc_exit(EXIT_FAILURE);
   }
 }
@@ -485,7 +550,7 @@ static void wait_for_a_database(void) {
   publish_state(WS_UNAVAILABLE);
 
   // a flag set before the slot was claimed comes without a latch
-  bool should_restart = pg_atomic_exchange_u32(&my_slot->got_restart, 0);
+  bool should_restart = take_restart();
   while (!should_restart)
     wait_while_processing_interrupts(WORKER_WAIT_NO_TIMEOUT, &should_restart);
 
@@ -889,6 +954,9 @@ static void net_shmem_startup(void) {
     for (int i = 0; i < NET_MAX_DATABASES; i++) {
       WorkerSlot *slot = &net_shared->slots[i];
       pg_atomic_init_u32(&slot->got_restart, 0);
+      pg_atomic_init_u32(&slot->restarts, 0);
+      pg_atomic_init_u32(&slot->restarts_taken, 0);
+      pg_atomic_init_u32(&slot->restarts_served, 0);
       pg_atomic_init_u32(&slot->status, WS_NOT_YET);
       pg_atomic_init_u32(&slot->connect_failures, 0);
       pg_atomic_init_u32(&slot->dboid, InvalidOid);
