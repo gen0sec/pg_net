@@ -1,6 +1,7 @@
 """Every existing install must reach the schema of a fresh one through `alter extension pg_net update`."""
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -243,3 +244,256 @@ def test_queued_request_survives_the_update(db, install):
         description="the queued request to be processed",
     )
     assert status == (200,)
+
+
+@pytest.fixture
+def ordinary_role(db):
+    db.execute("create role trigger_owner login")
+    db.execute("create schema trigger_owner authorization trigger_owner")
+    conn = psycopg.connect("dbname=postgres user=trigger_owner", autocommit=True)
+    conn.execute("create table trigger_owner.calls (who text)")
+    conn.execute("grant usage on schema trigger_owner to public")
+    conn.execute("grant insert on trigger_owner.calls to public")
+    conn.execute("""
+        create function trigger_owner.record_role() returns trigger language plpgsql as $$
+        begin
+          insert into trigger_owner.calls values (current_user);
+          return null;
+        end $$
+    """)
+    conn.execute("""
+        create function trigger_owner.record_call() returns boolean language plpgsql as $$
+        begin
+          insert into trigger_owner.calls values (current_user);
+          return true;
+        end $$
+    """)
+    yield conn
+    conn.close()
+    db.execute("drop schema trigger_owner cascade")
+    db.execute("drop role trigger_owner")
+
+
+NET_TABLES = ["net.http_request_queue", "net._http_response"]
+
+
+def create_trigger(conn, table, function, name="record_role"):
+    conn.execute(f"""
+        create trigger {name} after insert or delete on {table}
+        for each statement execute function {function}()
+    """)
+
+
+@pytest.mark.parametrize("table", NET_TABLES)
+def test_ordinary_role_cannot_create_a_trigger(db, ordinary_role, table):
+    db.execute("create extension pg_net")
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        create_trigger(ordinary_role, table, "trigger_owner.record_role")
+
+
+@pytest.mark.parametrize(
+    "install",
+    [install_upstream_0_20_6, install_fork_0_21_0],
+)
+def test_update_disables_all_triggers(db, ordinary_role, install):
+    install(db)
+    for table in NET_TABLES:
+        create_trigger(ordinary_role, table, "trigger_owner.record_role")
+    db.execute("create schema admin")
+    try:
+        db.execute("""
+            create function admin.keep() returns trigger language plpgsql as
+            $$ begin return null; end $$
+        """)
+        create_trigger(db, "net._http_response", "admin.keep", name="admin")
+        # a function that every role can use, the condition calls one of the ordinary role
+        ordinary_role.execute("""
+            create trigger condition before delete on net.http_request_queue
+            for each row when (trigger_owner.record_call())
+            execute function suppress_redundant_updates_trigger()
+        """)
+
+        # read at once, the driver frees the notice after the handler
+        notices = []
+        db.add_notice_handler(
+            lambda diag: notices.append((diag.severity, diag.message_primary))
+        )
+        db.execute("alter extension pg_net update")
+
+        warnings = [message for severity, message in notices if severity == "WARNING"]
+        assert warnings == [
+            "disabled trigger condition on net.http_request_queue",
+            "disabled trigger record_role on net.http_request_queue",
+            "disabled trigger admin on net._http_response",
+            "disabled trigger record_role on net._http_response",
+        ]
+        assert db.execute("""
+            select tgrelid::regclass::text, tgname, tgenabled::text from pg_trigger
+            where tgrelid in ('net.http_request_queue'::regclass, 'net._http_response'::regclass)
+              and not tgisinternal
+            order by 1, 2
+        """).fetchall() == [
+            ("net._http_response", "admin", "D"),
+            ("net._http_response", "record_role", "D"),
+            ("net.http_request_queue", "condition", "D"),
+            ("net.http_request_queue", "record_role", "D"),
+        ]
+
+        db.execute("select net.wait_until_running()")
+        request_id = ordinary_role.execute(
+            "select net.http_get('http://localhost:8080/pathological?status=200')"
+        ).fetchone()[0]
+        wait_until(
+            lambda: ordinary_role.execute(
+                "select status_code from net._http_response where id = %s",
+                (request_id,),
+            ).fetchall(),
+            lambda rows: rows == [(200,)],
+            description="the response",
+        )
+        assert (
+            ordinary_role.execute("select who from trigger_owner.calls").fetchall()
+            == []
+        )
+    finally:
+        db.execute("drop schema admin cascade")
+
+
+def test_update_disables_a_trigger_that_is_being_created(db, ordinary_role):
+    install_fork_0_21_0(db)
+    with (
+        psycopg.connect("dbname=postgres", autocommit=True) as updater,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        with ordinary_role.transaction():
+            create_trigger(
+                ordinary_role, "net.http_request_queue", "trigger_owner.record_role"
+            )
+            update = pool.submit(updater.execute, "alter extension pg_net update")
+            wait_until(
+                lambda: db.execute(
+                    "select wait_event_type from pg_stat_activity where pid = %s",
+                    (updater.info.backend_pid,),
+                ).fetchone()[0],
+                lambda wait: wait == "Lock",
+                description="the update to wait for the trigger",
+            )
+        update.result(timeout=30)
+
+    assert db.execute(
+        "select tgenabled::text from pg_trigger where tgname = 'record_role'"
+    ).fetchall() == [("D",)]
+
+
+def test_update_does_not_deadlock_with_a_request(db):
+    install_fork_0_21_0(db)
+    with (
+        psycopg.connect("dbname=postgres", autocommit=True) as updater,
+        psycopg.connect("dbname=postgres", autocommit=True) as caller,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        with caller.transaction():
+            caller.execute(
+                "select net.http_get('http://localhost:8080/pathological?status=200')"
+            )
+            update = pool.submit(updater.execute, "alter extension pg_net update")
+            wait_until(
+                lambda: db.execute(
+                    "select wait_event_type from pg_stat_activity where pid = %s",
+                    (updater.info.backend_pid,),
+                ).fetchone()[0],
+                lambda wait: wait == "Lock",
+                description="the update to wait for the request",
+            )
+            caller.execute("select count(*) from net._http_response")
+        update.result(timeout=30)
+
+
+def test_update_warns_about_a_trigger_grant_of_another_role(db):
+    install_fork_0_21_0(db)
+    db.execute("create role granting")
+    try:
+        db.execute("grant trigger on net._http_response to granting with grant option")
+        db.execute("set role granting")
+        db.execute("grant trigger on net._http_response to public")
+        db.execute("reset role")
+        messages = []
+        db.add_notice_handler(lambda diag: messages.append(diag.message_primary))
+        db.execute("alter extension pg_net update")
+        assert messages == [
+            "every role can still create triggers on net._http_response"
+        ]
+    finally:
+        db.execute("reset role")
+        db.execute("drop extension pg_net")
+        db.execute("drop role granting")
+
+
+@pytest.fixture
+def closer_matches(db, ordinary_role):
+    """Functions of an ordinary role that match some arguments better than the built-in ones"""
+    db.execute("grant create on schema public to trigger_owner")
+    for signature, result in [
+        ("format(text, regclass, name)", "text"),
+        ("format(text, regprocedure)", "text"),
+        ("format(text, regrole)", "text"),
+        ("format(text, regrole, regclass)", "text"),
+        ("convert_to(text, text)", "bytea"),
+        ("jsonb_build_object(text, text)", "jsonb"),
+        ("pg_sleep(numeric)", "void"),
+        ("array_agg_step(text[], text)", "text[]"),
+        ("jsonb_object_agg_step(jsonb, text, jsonb)", "jsonb"),
+    ]:
+        ordinary_role.execute(f"""
+            create function public.{signature} returns {result} language plpgsql as
+            $$ begin raise exception 'called a function of an ordinary role'; end $$
+        """)
+    ordinary_role.execute(
+        "create aggregate public.array_agg(text) (sfunc = public.array_agg_step, stype = text[])"
+    )
+    ordinary_role.execute("""
+        create aggregate public.jsonb_object_agg(text, jsonb)
+            (sfunc = public.jsonb_object_agg_step, stype = jsonb)
+    """)
+    yield
+    db.execute("drop owned by trigger_owner cascade")
+    db.execute("create schema trigger_owner authorization trigger_owner")
+
+
+def test_update_ignores_functions_of_an_ordinary_role(
+    db, ordinary_role, closer_matches
+):
+    install_fork_0_21_0(db)
+    create_trigger(ordinary_role, "net.http_request_queue", "trigger_owner.record_role")
+    db.execute("alter extension pg_net update")
+    assert version(db) == "0.22.0"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        """net.http_get('http://localhost:8080/anything', params => '{"a": "b"}')""",
+        """net.http_get('http://localhost:8080/anything', headers => '{"a": "b"}', idempotency_key => 'k')""",
+        "net.http_post('http://localhost:8080/anything')",
+        """net.http_post('http://localhost:8080/anything', params => '{"a": "b"}')""",
+        """net.http_delete('http://localhost:8080/anything', params => '{"a": "b"}')""",
+        """net.http_delete('http://localhost:8080/anything', body => '{"a": "b"}')""",
+    ],
+)
+def test_requests_ignore_functions_of_an_ordinary_role(db, closer_matches, call):
+    db.execute("create extension pg_net")
+    assert db.execute(f"select {call}").fetchone()[0] is not None
+
+
+def test_waiting_for_a_response_ignores_functions_of_an_ordinary_role(
+    db, closer_matches
+):
+    db.execute("create extension pg_net")
+    db.execute("select net.wait_until_running()")
+    request_id = db.execute(
+        "select net.http_get('http://localhost:8080/delay?s=0.5')"
+    ).fetchone()[0]
+    assert db.execute(
+        "select (net._http_collect_response(%s, async => false)).status::text",
+        (request_id,),
+    ).fetchone() == ("SUCCESS",)

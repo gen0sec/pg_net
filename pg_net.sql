@@ -41,7 +41,7 @@ begin
 
         if rec is null then
             -- Wait 50 ms before checking again
-            perform pg_sleep(0.05);
+            perform pg_catalog.pg_sleep(0.05);
         end if;
     end loop;
 
@@ -120,12 +120,12 @@ LANGUAGE sql IMMUTABLE
 AS $$
     select coalesce(
         (
-            select jsonb_object_agg(key, value)
+            select pg_catalog.jsonb_object_agg(key, value)
             from jsonb_each(coalesce(headers, '{}'::jsonb))
             where lower(key) <> 'idempotency-key'
         ),
         '{}'::jsonb
-    ) || jsonb_build_object('Idempotency-Key', idempotency_key);
+    ) || pg_catalog.jsonb_build_object('Idempotency-Key', idempotency_key);
 $$;
 
 ALTER FUNCTION net._with_idempotency_key (headers jsonb, idempotency_key text) OWNER TO postgres;
@@ -176,7 +176,7 @@ declare
     request_id bigint;
     params_array text[];
 begin
-    select coalesce(array_agg(net._urlencode_string(key) || '=' || net._urlencode_string(value)), '{}')
+    select coalesce(pg_catalog.array_agg(net._urlencode_string(key) || '=' || net._urlencode_string(value)), '{}')
     into params_array
     from jsonb_each_text(params);
 
@@ -190,7 +190,7 @@ begin
         'DELETE',
         net._encode_url_with_params_array(url, params_array),
         headers,
-        convert_to(body::text, 'UTF8'),
+        pg_catalog.convert_to(body::text, 'UTF8'),
         timeout_milliseconds,
         max_retries
     )
@@ -218,7 +218,7 @@ declare
     request_id bigint;
     params_array text[];
 begin
-    select coalesce(array_agg(net._urlencode_string(key) || '=' || net._urlencode_string(value)), '{}')
+    select coalesce(pg_catalog.array_agg(net._urlencode_string(key) || '=' || net._urlencode_string(value)), '{}')
     into params_array
     from jsonb_each_text(params);
 
@@ -289,7 +289,7 @@ begin
     end if;
 
     select
-        coalesce(array_agg(net._urlencode_string(key) || '=' || net._urlencode_string(value)), '{}')
+        coalesce(pg_catalog.array_agg(net._urlencode_string(key) || '=' || net._urlencode_string(value)), '{}')
     into
         params_array
     from
@@ -305,7 +305,7 @@ begin
         'POST',
         net._encode_url_with_params_array(url, params_array),
         headers,
-        convert_to(body::text, 'UTF8'),
+        pg_catalog.convert_to(body::text, 'UTF8'),
         timeout_milliseconds,
         max_retries
     )
@@ -393,11 +393,23 @@ GRANT USAGE
   ON SCHEMA net
   TO PUBLIC;
 
-GRANT ALL PRIVILEGES
+GRANT SELECT
+    , INSERT
+    , REFERENCES
+    , DELETE
+    , TRUNCATE
+    , maintain
+    , UPDATE
   ON TABLE net._http_response
   TO PUBLIC;
 
-GRANT ALL PRIVILEGES
+GRANT SELECT
+    , INSERT
+    , REFERENCES
+    , DELETE
+    , TRUNCATE
+    , maintain
+    , UPDATE
   ON TABLE net.http_request_queue
   TO PUBLIC;
 
